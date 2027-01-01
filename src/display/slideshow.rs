@@ -877,11 +877,11 @@ fn segment_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 fn arc_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, until: f32) -> f32 {
     let pieces = 12;
     var nearest = 1e6;
-    var from = a;
+    var start = a;
     for (var i = 1; i <= pieces; i++) {
-        let to = arc_point(a, b, until * f32(i) / f32(pieces));
-        nearest = min(nearest, segment_distance(p, from, to));
-        from = to;
+        let end = arc_point(a, b, until * f32(i) / f32(pieces));
+        nearest = min(nearest, segment_distance(p, start, end));
+        start = end;
     }
     return nearest;
 }
@@ -971,3 +971,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c, 1.0);
 }
 "#;
+
+#[cfg(test)]
+mod shader_tests {
+    use super::{SHADER, TRAIL_MAX};
+    use iced::wgpu::naga;
+
+    /// The shader is otherwise only checked when the display creates its
+    /// pipeline, where a mistake is a panic on the photo frame
+    #[test]
+    fn shader_is_valid_wgsl() {
+        let source = SHADER.replace("TRAIL_MAX", &TRAIL_MAX.to_string());
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+    }
+}
