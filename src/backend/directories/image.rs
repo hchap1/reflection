@@ -211,10 +211,7 @@ impl ReflectionImage {
 
             // Drop the alpha channel: it carries nothing for a photo and JPEG
             // cannot represent it.
-            DynamicImage::ImageRgba8(buffer)
-                .to_rgb8()
-                .save(&path)
-                .map_err(Error::from)
+            save_image(&DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(buffer).to_rgb8()), &path)
         }).await?
     }
 
