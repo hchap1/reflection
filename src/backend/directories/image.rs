@@ -345,14 +345,16 @@ impl ReflectionImage {
             ).await?;
 
             while let Some(bytes) = byte_stream.next().await {
-                buf_writer.write_all(&bytes?).await?;
+                let bytes = bytes?;
+                buf_writer.write_all(&bytes).await?;
             }
         } else {
             let mut byte_stream = get_download_handle(access_token, photo.id.clone())
                 .await?;
 
             while let Some(bytes) = byte_stream.next().await {
-                buf_writer.write_all(&bytes?).await?;
+                let bytes = bytes?;
+                buf_writer.write_all(&bytes).await?;
             }
         }
 
