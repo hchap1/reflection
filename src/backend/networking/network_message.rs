@@ -3,6 +3,7 @@ use rkyv::Deserialize;
 use rkyv::Serialize;
 
 use crate::backend::database::authentication_storage::Authentication;
+use crate::backend::database::settings::Appearance;
 use crate::backend::database::sql::Album;
 use crate::backend::database::sql::User;
 use crate::backend::database::sql::Photo;
@@ -132,9 +133,10 @@ pub enum ControlToDisplay {
     // If no thumbnail exists, never send the second packet
     RequestPhotosInAlbum(Album),
 
-    // Tell the display application to pull photos from a specified album
-    // When the display application is changed, the display application echoes back
-    SetActiveAlbum(Option<Album>),
+    // Tell the display application which albums to show: any number, their
+    // photos shuffled together when there is more than one; none clears the
+    // screen. The display echoes the result back as SelectedAlbums.
+    SetActiveAlbums(Vec<Album>),
 
     // Request the albums owned by a User, so that the control application
     // Can select to add an album to the database
@@ -171,9 +173,9 @@ pub enum ControlToDisplay {
     // is already running, another follows straight after it.
     SyncNow,
 
-    // Turn the overlays on or off: (show location map, show date).
-    // Applied at once, saved, and echoed back as OverlayInformation.
-    SetOverlays(bool, bool),
+    // Change how photos are presented (fill mode, overlays). Applied at once,
+    // saved, and echoed back as AppearanceInformation.
+    SetAppearance(Appearance),
 
     // Shuffle the active album's order and switch to a random photo now
     Shuffle,
@@ -200,10 +202,8 @@ pub enum DisplayToControl {
     // This is sent whenever a new album is added, OR a state is requested
     AlbumInformation(Album),
 
-    // SelectedAlbum
-    // Provide the state of the currently selected album
-    // This is sent whenever this changes, OR a state is requested
-    SelectedAlbum(Option<Album>),
+    // The albums being shown. Sent whenever they change, or are requested
+    SelectedAlbums(Vec<Album>),
 
     // Response to RequestAlbumCover
     // This includes the thumbnail bytes
@@ -247,7 +247,7 @@ pub enum DisplayToControl {
     // every sync; broadcast then, and sent in answer to RequestSyncStatus.
     StorageUsage(StorageUsage),
 
-    // Which overlays are on: (show location map, show date). Sent in answer
-    // to RequestSettings, and to every control application when they change.
-    OverlayInformation(bool, bool),
+    // How photos are presented. Sent in answer to RequestSettings, and to
+    // every control application when it changes.
+    AppearanceInformation(Appearance),
 }

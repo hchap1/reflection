@@ -28,7 +28,7 @@ use crate::backend::database::database_backend::Database;
 use crate::backend::database::sql::Album;
 use crate::backend::database::sql::Photo;
 use crate::backend::database::sql::SQL;
-use crate::backend::database::settings::{Overlays, Settings};
+use crate::backend::database::settings::{Appearance, Settings};
 use crate::backend::directories::image::{PREVIEW_SIZE, ReflectionImage};
 use crate::backend::networking::network_message::DisplayToControl;
 use crate::backend::networking::network_message::{StorageUsage, SyncLogEntry, SyncPhase, SyncStatus};
@@ -85,8 +85,8 @@ pub enum Message {
 
     // Overlay switches restored from the database, or changed by a control
     // application
-    OverlaysLoaded(Overlays),
-    ApplyOverlays(Overlays),
+    AppearanceLoaded(Appearance),
+    ApplyAppearance(Appearance),
 
     // Shuffle the album's order and switch to a random photo now
     Shuffle,
@@ -95,8 +95,8 @@ pub enum Message {
     FadeTick,
 
     // The active album has been changed
-    AlbumChange(Option<Album>),
-    AlbumChangeByID(String, String),
+    AlbumChange(Vec<Album>),
+    AlbumChangeByIDs(Vec<(String, String)>),
     ReloadPhotosInActive(Vec<Photo>),
     LoadNextImage,
     ImageDataLoaded(Box<LoadedSwitch>),
@@ -122,7 +122,7 @@ pub enum Message {
 
     // Add photos newly recorded in the database to the album on screen:
     // (album_id, user_id, every photo the database holds for that album)
-    MergeActiveAlbum,
+    MergeActiveAlbum(Album),
     MergePhotosInActive(String, String, Vec<Photo>),
 
     // Tell control applications about users whose login status changed
@@ -210,13 +210,14 @@ impl Fade {
 
 pub struct Application {
     node: Option<Arc<Node>>,
-    pub active_album: Option<Album>,
+    // The albums being shown, their photos mixed together in `photos_in_album`
+    pub active_albums: Vec<Album>,
     download_permit: Arc<Semaphore>,
 
     // Photo cycling period and crossfade duration, persisted in the database
     // and editable from the control application.
     pub settings: Settings,
-    pub overlays: Overlays,
+    pub appearance: Appearance,
     fade: Option<Fade>,
 
     // Deadline until which frames keep being drawn after a crossfade ends.
@@ -304,12 +305,12 @@ impl Application {
     pub fn new() -> Self {
         Self {
             node: None,
-            active_album: None,
+            active_albums: Vec::new(),
             // Kept low: OneDrive starts refusing requests (429) well before ten
             // full-size downloads at once, and the Pi gains little from more.
             download_permit: Arc::new(Semaphore::new(4)),
             settings: Settings::default(),
-            overlays: Overlays::default(),
+            appearance: Appearance::default(),
             current_photo: None,
             fade: None,
             last_switch: Instant::now(),
@@ -430,9 +431,9 @@ impl Application {
                         Ok(settings) => Message::SettingsLoaded(settings),
                         Err(e) => Message::Error(e)
                     }),
-                    Task::future(Overlays::load())
+                    Task::future(Appearance::load())
                     .map(|res| match res {
-                        Ok(overlays) => Message::OverlaysLoaded(overlays),
+                        Ok(overlays) => Message::AppearanceLoaded(overlays),
                         Err(e) => Message::Error(e)
                     }),
                 ])
@@ -443,34 +444,38 @@ impl Application {
             // first four characters give the length of the album_id and the
             // remainder is the user_id.
             Message::RestoreActiveAlbum => {
-                Task::future(SQL::select_setting_by_name("active_album"))
-                .map(|res| match res {
-                    Ok(value) => match value {
-                        Some(hybrid_id) => {
-                            let mut chars = hybrid_id
-                                .chars();
-
-                            let size = match chars
-                                .by_ref()
-                                .take(4)
-                                .collect::<String>()
-                                .parse::<usize>() {
-                                Ok(size) => size,
-                                Err(_) => return Message::Error(Error::InvalidAlbum)
-                            };
-
-                            let album_id = chars
-                                .by_ref()
-                                .take(size)
-                                .collect::<String>();
-
-                            let user_id = chars
-                                .collect::<String>();
-
-                            Message::AlbumChangeByID(album_id, user_id)
-                        },
-                        None => Message::None
+                Task::future(async {
+                    if let Some(value) = SQL::select_setting_by_name(
+                        crate::display::process_packet::ACTIVE_ALBUMS_KEY
+                    ).await? {
+                        return Ok(value
+                            .lines()
+                            .filter_map(|line| line.split_once('\t'))
+                            .map(|(album_id, user_id)| (album_id.to_string(), user_id.to_string()))
+                            .collect::<Vec<_>>());
                     }
+
+                    // The single-album setting from before several albums
+                    // could be shown: length-prefixed, "abcd" giving the
+                    // length of the album id, followed by the album id and
+                    // then the user id.
+                    let Some(hybrid_id) = SQL::select_setting_by_name("active_album").await? else {
+                        return Ok(Vec::new());
+                    };
+                    let mut chars = hybrid_id.chars();
+                    let size = chars
+                        .by_ref()
+                        .take(4)
+                        .collect::<String>()
+                        .parse::<usize>()
+                        .map_err(|_| Error::InvalidAlbum)?;
+                    let album_id = chars.by_ref().take(size).collect::<String>();
+                    let user_id = chars.collect::<String>();
+                    Ok(vec![(album_id, user_id)])
+                })
+                .map(|res: crate::error::Res<Vec<(String, String)>>| match res {
+                    Ok(ids) if ids.is_empty() => Message::None,
+                    Ok(ids) => Message::AlbumChangeByIDs(ids),
                     Err(e) => Message::Error(e)
                 })
             },
@@ -547,21 +552,18 @@ impl Application {
                     })
             },
 
-            Message::OverlaysLoaded(overlays) => {
-                self.overlays = overlays;
+            Message::AppearanceLoaded(overlays) => {
+                self.appearance = overlays;
                 Task::none()
             },
 
             // Shown from the next frame; saved, then echoed to every control
             // application so their switches agree.
-            Message::ApplyOverlays(overlays) => {
-                self.overlays = overlays;
+            Message::ApplyAppearance(overlays) => {
+                self.appearance = overlays;
                 Task::future(async move { overlays.save().await })
                     .map(|res| match res {
-                        Ok(saved) => Message::Send(DisplayToControl::OverlayInformation(
-                            saved.show_location,
-                            saved.show_date
-                        )),
+                        Ok(saved) => Message::Send(DisplayToControl::AppearanceInformation(saved)),
                         Err(e) => Message::Error(e)
                     })
             },
@@ -683,8 +685,8 @@ impl Application {
                 // downloaded, the switch simply skips that photo, exactly as it
                 // does for an album still downloading at start-up.
                 SyncEvent::AlbumUpdated(album) => {
-                    if self.active_album.as_ref() == Some(&album) {
-                        Task::done(Message::MergeActiveAlbum)
+                    if self.active_albums.contains(&album) {
+                        Task::done(Message::MergeActiveAlbum(album))
                     } else {
                         Task::none()
                     }
@@ -776,22 +778,19 @@ impl Application {
                 )))
             },
 
-            // Re-read the active album's photos from the database
-            Message::MergeActiveAlbum => match self.active_album.as_ref() {
-                Some(album) => {
-                    let album_id = album.id.clone();
-                    let user_id = album.user_id.clone();
-                    Task::perform(
-                        SQL::select_photos_by_album(album_id.clone(), user_id.clone()),
-                        move |res| match res {
-                            Ok(photos) => Message::MergePhotosInActive(
-                                album_id.clone(), user_id.clone(), photos
-                            ),
-                            Err(e) => Message::Error(e)
-                        }
-                    )
-                },
-                None => Task::none()
+            // Re-read one shown album's photos from the database
+            Message::MergeActiveAlbum(album) => {
+                let album_id = album.id.clone();
+                let user_id = album.user_id.clone();
+                Task::perform(
+                    SQL::select_photos_by_album(album_id.clone(), user_id.clone()),
+                    move |res| match res {
+                        Ok(photos) => Message::MergePhotosInActive(
+                            album_id.clone(), user_id.clone(), photos
+                        ),
+                        Err(e) => Message::Error(e)
+                    }
+                )
             },
 
             // Append photos the rotation does not have yet.
@@ -801,9 +800,9 @@ impl Application {
             // lookahead, a switch in flight — pointing at the same photo, so the
             // slideshow carries on undisturbed and reaches the new photos in turn.
             Message::MergePhotosInActive(album_id, user_id, photos) => {
-                let still_active = self.active_album
-                    .as_ref()
-                    .is_some_and(|album| album.id == album_id && album.user_id == user_id);
+                let still_active = self.active_albums
+                    .iter()
+                    .any(|album| album.id == album_id && album.user_id == user_id);
 
                 if !still_active {
                     return Task::none();
@@ -892,21 +891,31 @@ impl Application {
             },
 
             // The album has been changed, reload display
-            Message::AlbumChange(album) => {
-                self.active_album = album;
+            //
+            // Several albums are mixed together, shuffled so that each album's
+            // photos are spread through the rotation rather than shown one
+            // album after another. A single album keeps its own order.
+            Message::AlbumChange(albums) => {
+                self.active_albums = albums.clone();
 
-                match self.active_album.as_ref() {
-                    Some(album) => Task::perform(
-                        SQL::select_photos_by_album(album.id.clone(), album.user_id.clone()),
-                        |res| match res {
-                            Ok(photos) => Message::ReloadPhotosInActive(photos),
-                            Err(e) => Message::Error(e)
+                Task::perform(
+                    async move {
+                        let mut photos = Vec::new();
+                        for album in &albums {
+                            photos.extend(
+                                SQL::select_photos_by_album(album.id.clone(), album.user_id.clone()).await?
+                            );
                         }
-                    ),
-                    None => {
-                        Task::done(Message::ReloadPhotosInActive(Vec::new()))
+                        if albums.len() > 1 {
+                            fastrand::shuffle(&mut photos);
+                        }
+                        Ok::<Vec<Photo>, Error>(photos)
+                    },
+                    |res| match res {
+                        Ok(photos) => Message::ReloadPhotosInActive(photos),
+                        Err(e) => Message::Error(e)
                     }
-                }
+                )
             },
 
             // A new set of photos is to be loaded for the active album
@@ -1270,14 +1279,20 @@ impl Application {
             }
 
             // Set album by ID
-            Message::AlbumChangeByID(album_id, user_id) => {
+            // Albums no longer on record are dropped
+            Message::AlbumChangeByIDs(ids) => {
                 Task::perform(
-                    SQL::select_album_by_id(album_id, user_id),
+                    async move {
+                        let mut albums = Vec::new();
+                        for (album_id, user_id) in ids {
+                            if let Some(album) = SQL::select_album_by_id(album_id, user_id).await? {
+                                albums.push(album);
+                            }
+                        }
+                        Ok::<Vec<Album>, Error>(albums)
+                    },
                     |res| match res {
-                        Ok(maybe_album) => match maybe_album {
-                            Some(album) => Message::AlbumChange(Some(album)),
-                            None => Message::Error(Error::InvalidAlbum)
-                        },
+                        Ok(albums) => Message::AlbumChange(albums),
                         Err(e) => Message::Error(e)
                     }
                 )
@@ -1335,9 +1350,9 @@ impl Application {
             Message::DownloadComplete(photo) => {
                 // The photo is usually in the rotation already, added when its
                 // record was listed; only add it if it is not.
-                if let Some(album) = &self.active_album
-                    && album.id == photo.album_id
-                    && album.user_id == photo.user_id
+                if self.active_albums
+                    .iter()
+                    .any(|album| album.id == photo.album_id && album.user_id == photo.user_id)
                     && let Ok(mut photos_vec) = self.photos_in_album.lock()
                     && !photos_vec.iter().any(|known| known.id == photo.id)
                 {
@@ -1545,13 +1560,14 @@ impl Application {
                     current,
                     previous,
                     preload,
-                    show_map: self.overlays.show_location,
-                    show_date: self.overlays.show_date,
+                    show_map: self.appearance.show_location,
+                    show_date: self.appearance.show_date,
+                    fill: self.appearance.fill == crate::backend::database::settings::FillMode::Fill,
                 })
                     .width(Length::Fill)
                     .height(Length::Fill);
 
-                if !self.overlays.show_date {
+                if !self.appearance.show_date {
                     return photo.into();
                 }
 

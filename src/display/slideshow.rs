@@ -109,6 +109,8 @@ pub struct Slideshow {
     pub preload: Vec<Texture>,
     pub show_map: bool,
     pub show_date: bool,
+    // Cover the screen with the photo, cropping, rather than fit it whole
+    pub fill: bool,
 }
 
 impl<Message> shader::Program<Message> for Slideshow {
@@ -129,6 +131,7 @@ impl<Message> shader::Program<Message> for Slideshow {
             preload: self.preload.clone(),
             show_map: self.show_map,
             show_date: self.show_date,
+            fill: self.fill,
         }
     }
 }
@@ -141,6 +144,7 @@ pub struct Frame {
     preload: Vec<Texture>,
     show_map: bool,
     show_date: bool,
+    fill: bool,
 }
 
 /// Matches `Uniforms` in the shader: eight vec4s.
@@ -468,7 +472,7 @@ impl shader::Primitive for Frame {
                 flag(pipeline.srgb_output),
                 OVERLAY_RADIUS,
                 MAP_PADDING,
-                MAP_LATITUDE_TOP - MAP_LATITUDE_BOTTOM,
+                flag(self.fill),
             ],
         ];
         let bytes: Vec<u8> = uniforms
@@ -593,7 +597,7 @@ struct Uniforms {
     // x0, y0, x1, y1 (logical px)
     map_rect: vec4<f32>,
     date_rect: vec4<f32>,
-    // sRGB output, corner radius, map padding, map latitude span
+    // sRGB output, corner radius, map padding, fill the screen
     style: vec4<f32>,
 };
 
@@ -605,7 +609,9 @@ struct Uniforms {
 @group(0) @binding(5) var previous_backdrop: texture_2d<f32>;
 @group(0) @binding(6) var world_map: texture_2d<f32>;
 
+// In step with MAP_LATITUDE_TOP and MAP_LATITUDE_BOTTOM in the Rust above
 const MAP_LATITUDE_TOP: f32 = 84.0;
+const MAP_LATITUDE_SPAN: f32 = 142.0;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -646,6 +652,15 @@ fn contain(uv: vec2<f32>, image: vec2<f32>) -> vec2<f32> {
 
 fn inside(p: vec2<f32>) -> bool {
     return p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0;
+}
+
+// Where on a photo a screen position falls: fitted whole, or covering the
+// screen in fill mode (in which case every position is on the photo)
+fn place_photo(uv: vec2<f32>, image: vec2<f32>) -> vec2<f32> {
+    if (u.style.w > 0.5) {
+        return cover(uv, image);
+    }
+    return contain(uv, image);
 }
 
 // Colours below are written in sRGB; convert when the output is linear.
@@ -717,7 +732,7 @@ fn draw_plate(base: vec3<f32>, px: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
 // Map position (logical px) of a longitude/latitude on the map inset
 fn map_point(lon_lat: vec2<f32>, lo: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
     let x = (lon_lat.x + 180.0) / 360.0;
-    let y = (MAP_LATITUDE_TOP - lon_lat.y) / u.style.w;
+    let y = (MAP_LATITUDE_TOP - lon_lat.y) / MAP_LATITUDE_SPAN;
     return lo + vec2<f32>(x, y) * size;
 }
 
@@ -725,14 +740,14 @@ fn map_point(lon_lat: vec2<f32>, lo: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Explicit level-0 sampling: no derivatives, so sampling is well defined
     // whatever path a pixel takes through the branches.
-    let current_photo_uv = contain(in.uv, u.current.xy);
+    let current_photo_uv = place_photo(in.uv, u.current.xy);
     var current = textureSampleLevel(current_backdrop, smp, cover(in.uv, u.current.zw), 0.0).rgb;
     let current_sharp = textureSampleLevel(current_photo, smp, current_photo_uv, 0.0).rgb;
     if (inside(current_photo_uv)) {
         current = current_sharp;
     }
 
-    let previous_photo_uv = contain(in.uv, u.previous.xy);
+    let previous_photo_uv = place_photo(in.uv, u.previous.xy);
     var previous = textureSampleLevel(previous_backdrop, smp, cover(in.uv, u.previous.zw), 0.0).rgb;
     let previous_sharp = textureSampleLevel(previous_photo, smp, previous_photo_uv, 0.0).rgb;
     if (inside(previous_photo_uv)) {

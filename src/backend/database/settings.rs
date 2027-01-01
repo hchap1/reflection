@@ -7,6 +7,8 @@
 use crate::backend::database::sql::SQL;
 use crate::error::Res;
 
+use rkyv::{Archive, Deserialize, Serialize};
+
 /// Seconds a photo stays on screen before the next one is loaded.
 ///
 /// The ceiling is a full day, so the frame can also be used to show one photo
@@ -24,6 +26,7 @@ pub const PERIOD_KEY: &str = "period";
 pub const BLUR_DURATION_KEY: &str = "blur_duration";
 pub const SHOW_LOCATION_KEY: &str = "show_location";
 pub const SHOW_DATE_KEY: &str = "show_date";
+pub const FILL_MODE_KEY: &str = "fill_mode";
 
 /// The largest crossfade permitted for a given period.
 ///
@@ -104,29 +107,69 @@ impl Settings {
     }
 }
 
-/// What is drawn over the photos: a world map pinned where each photo was
-/// taken, and the date it was taken. Both off unless turned on.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Overlays {
-    pub show_location: bool,
-    pub show_date: bool,
+/// How a photo is fitted to the screen
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub enum FillMode {
+    /// The whole photo, centred, over a blurred copy of itself
+    #[default]
+    Fit,
+    /// Scaled to cover the whole screen, the excess cropped
+    Fill,
 }
 
-impl Overlays {
+impl FillMode {
+    pub const ALL: [FillMode; 2] = [FillMode::Fit, FillMode::Fill];
+
+    fn key(self) -> &'static str {
+        match self {
+            FillMode::Fit => "fit",
+            FillMode::Fill => "fill",
+        }
+    }
+}
+
+impl std::fmt::Display for FillMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FillMode::Fit => "Fit: whole photo, blurred surround",
+            FillMode::Fill => "Fill: fill the screen, crop the excess",
+        })
+    }
+}
+
+/// How photos are presented: how each is fitted to the screen, and what is
+/// drawn over them (a world map pinned where each photo was taken, and the
+/// date it was taken). Fit, with both overlays off, unless changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct Appearance {
+    pub show_location: bool,
+    pub show_date: bool,
+    pub fill: FillMode,
+}
+
+impl Appearance {
     /// Read the overlay switches, treating a missing or unreadable row as off
     pub async fn load() -> Res<Self> {
         let show_location = SQL::select_setting_by_name(SHOW_LOCATION_KEY).await?;
         let show_date = SQL::select_setting_by_name(SHOW_DATE_KEY).await?;
+        let fill = SQL::select_setting_by_name(FILL_MODE_KEY).await?;
 
         Ok(Self {
             show_location: show_location.as_deref() == Some("true"),
             show_date: show_date.as_deref() == Some("true"),
+            fill: FillMode::ALL
+                .into_iter()
+                .find(|mode| fill.as_deref() == Some(mode.key()))
+                .unwrap_or_default(),
         })
     }
 
     pub async fn save(&self) -> Res<Self> {
         SQL::insert_or_update_setting(SHOW_LOCATION_KEY, &self.show_location.to_string()).await?;
         SQL::insert_or_update_setting(SHOW_DATE_KEY, &self.show_date.to_string()).await?;
+        SQL::insert_or_update_setting(FILL_MODE_KEY, self.fill.key()).await?;
         Ok(*self)
     }
 }

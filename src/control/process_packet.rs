@@ -88,25 +88,25 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
                 )
             },
 
-            ArchivedDisplayToControl::SelectedAlbum(album) => {
-                match album {
-                    ArchivedOption::Some(album) => {
-                        application.active_album = Some((album.user_id.to_string(), album.id.to_string()));
-                        application.albums.insert((album.user_id.to_string(), album.id.to_string()), own_album(album));
-
-                        // Open the playing album in the browse grid on connect,
-                        // so its thumbnails load without needing a click.
-                        if application.browsing_album.is_none() {
-                            return Ok(Task::done(Message::BrowseAlbum(own_album(album))));
-                        }
-
-                        Task::none()
-                    },
-                    ArchivedOption::None => {
-                        application.active_album = None;
-                        Task::none()
-                    }
+            ArchivedDisplayToControl::SelectedAlbums(albums) => {
+                let albums: Vec<_> = albums.iter().map(own_album).collect();
+                application.active_albums = albums
+                    .iter()
+                    .map(|album| (album.user_id.clone(), album.id.clone()))
+                    .collect();
+                for album in &albums {
+                    application.albums.insert((album.user_id.clone(), album.id.clone()), album.clone());
                 }
+
+                // Open a playing album in the browse grid on connect, so its
+                // thumbnails load without needing a click.
+                if application.browsing_album.is_none()
+                    && let Some(first) = albums.first()
+                {
+                    return Ok(Task::done(Message::BrowseAlbum(first.clone())));
+                }
+
+                Task::none()
             },
 
             ArchivedDisplayToControl::ReturnAlbumCover(album, cover) => {
@@ -200,8 +200,11 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
                 Task::done(Message::SyncLogReceived(entry))
             },
 
-            ArchivedDisplayToControl::OverlayInformation(show_location, show_date) => {
-                Task::done(Message::OverlaysReceived(*show_location, *show_date))
+            ArchivedDisplayToControl::AppearanceInformation(appearance) => {
+                Task::done(Message::AppearanceReceived(rkyv::deserialize::<
+                    crate::backend::database::settings::Appearance,
+                    rkyv::rancor::Error,
+                >(appearance)?))
             },
 
             ArchivedDisplayToControl::SettingsInformation(period, blur_duration) => {

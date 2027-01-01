@@ -141,40 +141,43 @@ async fn get_albums_belonging_to_user(user_id: String) -> Res<Vec<Album>> {
     )
 }
 
-/// Save this into the database
-/// Update the display server and control application
-async fn set_active_album(
-    album: Option<Album>
-) -> Res<()> {
-
-    // If the album exists
-    if let Some(album) = album {
-        // Ensure that the album is actually on record
-        if !SQL::select_all_albums()
-            .await?
-            .into_iter()
-            .any(|db_album| db_album.id == album.id) {
-            Err(Error::InvalidAlbum)?
+/// Record which albums are shown, keeping only those on record, and return
+/// them.
+///
+/// Stored as one `album_id<TAB>user_id` line per album under
+/// `active_albums`. The single-album `active_album` setting it replaces is
+/// removed; see `RestoreActiveAlbum` for how an old one is still read.
+async fn set_active_albums(albums: Vec<Album>) -> Res<Vec<Album>> {
+    let on_record = SQL::select_all_albums().await?;
+    let mut kept: Vec<Album> = Vec::new();
+    for album in albums {
+        let known = on_record
+            .iter()
+            .any(|db_album| db_album.id == album.id && db_album.user_id == album.user_id);
+        let duplicate = kept
+            .iter()
+            .any(|kept| kept.id == album.id && kept.user_id == album.user_id);
+        if known && !duplicate {
+            kept.push(album);
         }
-
-        // Record the new setting
-        let album_id = album.id;
-        let user_id = album.user_id;
-        let combination = format!(
-            "{:04}{}{}",
-            album_id.len(),
-            album_id,
-            user_id
-        );
-        SQL::insert_or_update_setting("active_album", &combination).await?;
-    } else {
-
-        // Delete the current album setting
-        SQL::delete_setting_by_name("active_album").await?;
     }
 
-    Ok(())
+    if kept.is_empty() {
+        SQL::delete_setting_by_name(ACTIVE_ALBUMS_KEY).await?;
+    } else {
+        let value = kept
+            .iter()
+            .map(|album| format!("{}\t{}", album.id, album.user_id))
+            .collect::<Vec<_>>()
+            .join("\n");
+        SQL::insert_or_update_setting(ACTIVE_ALBUMS_KEY, &value).await?;
+    }
+    SQL::delete_setting_by_name("active_album").await?;
+
+    Ok(kept)
 }
+
+pub const ACTIVE_ALBUMS_KEY: &str = "active_albums";
 
 pub fn process_packet(
     application: &mut Application,
@@ -337,14 +340,14 @@ pub fn process_packet(
         ArchivedControlToDisplay::RequestActive => {
             // Which album is selected must always be reported, even when a photo
             // is already showing. An earlier version returned the photo task
-            // directly from here, which silently dropped the SelectedAlbum
+            // directly from here, which silently dropped the SelectedAlbums
             // packet — leaving control applications unable to tell which album
             // was playing.
             let mut tasks = vec![
                 Task::done(
                     Message::Send(
-                        DisplayToControl::SelectedAlbum(
-                            application.active_album.clone()
+                        DisplayToControl::SelectedAlbums(
+                            application.active_albums.clone()
                         )
                     )
                 )
@@ -412,17 +415,14 @@ pub fn process_packet(
                 application.settings.period,
                 application.settings.blur_duration
             )),
-            Message::Send(DisplayToControl::OverlayInformation(
-                application.overlays.show_location,
-                application.overlays.show_date
-            )),
+            Message::Send(DisplayToControl::AppearanceInformation(application.appearance)),
         ])),
 
-        ArchivedControlToDisplay::SetOverlays(show_location, show_date) => Task::done(
-            Message::ApplyOverlays(crate::backend::database::settings::Overlays {
-                show_location: *show_location,
-                show_date: *show_date,
-            })
+        ArchivedControlToDisplay::SetAppearance(appearance) => Task::done(
+            Message::ApplyAppearance(rkyv::deserialize::<
+                crate::backend::database::settings::Appearance,
+                rkyv::rancor::Error,
+            >(appearance)?)
         ),
 
         ArchivedControlToDisplay::Shuffle => Task::done(Message::Shuffle),
@@ -435,21 +435,14 @@ pub fn process_packet(
 
         // Set the currently active album, return through
         // networking and also save in the database
-        ArchivedControlToDisplay::SetActiveAlbum(album) => {
-            let album = match album {
-                ArchivedOption::Some(album) => Some(own_album(album)),
-                ArchivedOption::None => None
-            };
+        ArchivedControlToDisplay::SetActiveAlbums(albums) => {
+            let albums: Vec<Album> = albums.iter().map(own_album).collect();
             Task::perform(
-                set_active_album(album.clone()),
+                set_active_albums(albums),
                 |res| match res {
-                    Ok(()) => Message::Batch(vec![
-                        Message::Send(
-                            DisplayToControl::SelectedAlbum(
-                                album.clone()
-                            )
-                        ),
-                        Message::AlbumChange(album)
+                    Ok(albums) => Message::Batch(vec![
+                        Message::Send(DisplayToControl::SelectedAlbums(albums.clone())),
+                        Message::AlbumChange(albums)
                     ]),
                     Err(e) => Message::Error(e)
                 }

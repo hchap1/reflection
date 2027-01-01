@@ -2,7 +2,7 @@ use bytes::Bytes;
 use iced::{
     alignment::{Horizontal, Vertical},
     widget::{
-        button, checkbox, container, image, image::Handle, toggler,
+        button, checkbox, container, image, image::Handle, pick_list, toggler,
         mouse_area, slider, text, text_input, Column, Row, Scrollable, Space,
     },
     Background, Border, Color, Element, Length, Padding, Subscription, Task,
@@ -17,7 +17,7 @@ use lan_tcp::networking::node::{Destination, Node, RecvPacket, SendPacket};
 use crate::{
     backend::{
         database::settings::{
-            self, Overlays, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
+            self, Appearance, FillMode, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
         },
         database::sql::{Album, Photo},
         networking::network_message::{
@@ -110,7 +110,8 @@ pub enum Message {
     CloseAddModal,
 
     // Album interaction
-    SetActiveAlbum(Album),
+    // Add an album to, or remove it from, those shown on the display
+    ToggleActiveAlbum(Album),
     BrowseAlbum(Album),
 
     // Connection liveness
@@ -132,7 +133,8 @@ pub enum Message {
     // Overlay switches and shuffle, in the settings page
     ToggleLocation(bool),
     ToggleDate(bool),
-    OverlaysReceived(bool, bool),
+    SetFillMode(FillMode),
+    AppearanceReceived(Appearance),
     Shuffle,
 
     // Synchronisation
@@ -149,7 +151,8 @@ pub enum Message {
 pub struct Application {
     pub node: Option<Arc<Node>>,
     pub users: HashMap<String, ObfuscatedUser>,
-    pub active_album: Option<(String, String)>,
+    // The albums shown on the display, as (user_id, album_id)
+    pub active_albums: Vec<(String, String)>,
     pub albums: HashMap<(String, String), Album>,
 
     pub album_covers: HashMap<(String, String), Handle>,
@@ -161,14 +164,14 @@ pub struct Application {
     pub hovered_user: Option<String>,
 
     // Album whose thumbnails are shown in the browse grid. Kept separate from
-    // `active_album` so the album playing on the display can be inspected
+    // `active_albums` so an album playing on the display can be inspected
     // without changing it, and vice versa.
     pub browsing_album: Option<(String, String)>,
 
     // Timing settings as last confirmed by the display application, and whether
     // the settings page is open.
     pub settings: Settings,
-    pub overlays: Overlays,
+    pub appearance: Appearance,
     pub show_settings: bool,
 
     // Connection liveness. `last_seen` is the moment the most recent packet of
@@ -226,7 +229,7 @@ impl Default for Application {
         Application {
             node: None,
             users: HashMap::new(),
-            active_album: None,
+            active_albums: Vec::new(),
             albums: HashMap::new(),
             album_covers: HashMap::new(),
             album_photos: HashMap::new(),
@@ -236,7 +239,7 @@ impl Default for Application {
             hovered_user: None,
             browsing_album: None,
             settings: Settings::default(),
-            overlays: Overlays::default(),
+            appearance: Appearance::default(),
             show_settings: false,
             last_seen: None,
             waiting_since: None,
@@ -411,9 +414,23 @@ impl Application {
                 Task::none()
             }
 
-            Message::SetActiveAlbum(album) => Task::done(Message::Send(
-                ControlToDisplay::SetActiveAlbum(Some(album)),
-            )),
+            // The display answers with the albums it now shows, which is
+            // when the selection here changes.
+            Message::ToggleActiveAlbum(album) => {
+                let key = (album.user_id.clone(), album.id.clone());
+                let mut keys = self.active_albums.clone();
+                if let Some(position) = keys.iter().position(|active| *active == key) {
+                    keys.remove(position);
+                } else {
+                    keys.push(key);
+                }
+
+                let albums = keys
+                    .iter()
+                    .filter_map(|key| self.albums.get(key).cloned())
+                    .collect();
+                Task::done(Message::Send(ControlToDisplay::SetActiveAlbums(albums)))
+            }
 
             // Show an album's contents. Photos and thumbnails stream back one
             // packet at a time, so the grid fills in progressively rather than
@@ -515,24 +532,23 @@ impl Application {
 
             // Sent at once: the display shows the change on its next frame
             Message::ToggleLocation(on) => {
-                self.overlays.show_location = on;
-                Task::done(Message::Send(ControlToDisplay::SetOverlays(
-                    self.overlays.show_location,
-                    self.overlays.show_date,
-                )))
+                self.appearance.show_location = on;
+                Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
             }
 
             Message::ToggleDate(on) => {
-                self.overlays.show_date = on;
-                Task::done(Message::Send(ControlToDisplay::SetOverlays(
-                    self.overlays.show_location,
-                    self.overlays.show_date,
-                )))
+                self.appearance.show_date = on;
+                Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
+            }
+
+            Message::SetFillMode(fill) => {
+                self.appearance.fill = fill;
+                Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
             }
 
             // What the display actually saved
-            Message::OverlaysReceived(show_location, show_date) => {
-                self.overlays = Overlays { show_location, show_date };
+            Message::AppearanceReceived(appearance) => {
+                self.appearance = appearance;
                 Task::none()
             }
 
@@ -1019,16 +1035,36 @@ impl Application {
         };
 
         let display_rows = Column::new()
+            .push(
+                Column::new()
+                    .push(
+                        Row::new()
+                            .push(text("Photo size").color(mocha::TEXT).size(15))
+                            .push(Space::new().width(Length::Fill))
+                            .push(
+                                pick_list(FillMode::ALL, Some(self.appearance.fill), Message::SetFillMode)
+                                    .text_size(13)
+                                    .padding([6, 10]),
+                            )
+                            .align_y(Vertical::Center),
+                    )
+                    .push(
+                        text("Fit shows the whole photo over a blurred copy of itself; Fill covers the screen and crops what does not fit.")
+                            .color(mocha::SURFACE1)
+                            .size(12),
+                    )
+                    .spacing(6),
+            )
             .push(overlay_switch(
                 "Location map",
                 "A small world map in the bottom right, pinned where each photo was taken (when the photo records it).",
-                self.overlays.show_location,
+                self.appearance.show_location,
                 Message::ToggleLocation,
             ))
             .push(overlay_switch(
                 "Date",
                 "The date each photo was taken, DD/MM/YYYY, in the bottom left.",
-                self.overlays.show_date,
+                self.appearance.show_date,
                 Message::ToggleDate,
             ))
             .push(
@@ -1181,7 +1217,7 @@ impl Application {
     fn albums_panel(&self) -> Element<'_, Message> {
         let list = Column::from_iter(self.albums.values().map(|album| {
             let key = (album.user_id.clone(), album.id.clone());
-            let is_active = self.active_album.as_ref() == Some(&key);
+            let is_active = self.active_albums.contains(&key);
 
             let mut row = Row::new()
                 .align_y(Vertical::Center)
@@ -1214,15 +1250,23 @@ impl Application {
 
             row = row.push(label);
 
-            // Selecting an album both starts it on the display and opens it in
-            // the browse grid, so one click does the expected thing.
-            button(row)
-                .on_press(Message::Batch(vec![
-                    Message::SetActiveAlbum(album.clone()),
-                    Message::BrowseAlbum(album.clone()),
-                ]))
-                .style(album_row_style(is_active))
-                .width(Length::Fill)
+            // The checkbox chooses whether the album is shown on the display
+            // (any number can be); the rest of the row opens it in the
+            // browse grid.
+            let toggled = album.clone();
+            Row::new()
+                .push(
+                    checkbox(is_active)
+                        .on_toggle(move |_| Message::ToggleActiveAlbum(toggled.clone())),
+                )
+                .push(
+                    button(row)
+                        .on_press(Message::BrowseAlbum(album.clone()))
+                        .style(album_row_style(is_active))
+                        .width(Length::Fill),
+                )
+                .spacing(6)
+                .align_y(Vertical::Center)
                 .into()
         }))
         .spacing(4)
@@ -1262,25 +1306,48 @@ impl Application {
     fn active_panel(&self) -> Element<'_, Message> {
         let mut body = Column::new().spacing(12).padding([0, 8]);
 
-        if let Some(key) = &self.active_album {
-            if let Some(album) = self.albums.get(key) {
-                let mut album_col = Column::new()
-                    .spacing(8)
-                    .align_x(Horizontal::Center)
-                    .padding(12);
+        // The albums being shown: covers side by side, then their names
+        let shown: Vec<_> = self
+            .active_albums
+            .iter()
+            .filter_map(|key| self.albums.get(key).map(|album| (key, album)))
+            .collect();
 
-                if let Some(h) = self.album_covers.get(key) {
-                    album_col = album_col.push(image(h.clone()).width(100).height(100));
-                }
+        if !shown.is_empty() {
+            let cover_size = if shown.len() == 1 { 100.0 } else { 56.0 };
+            let covers = Row::from_iter(shown.iter().take(4).filter_map(|(key, _)| {
+                self.album_covers
+                    .get(*key)
+                    .map(|h| image(h.clone()).width(cover_size).height(cover_size).into())
+            }))
+            .spacing(6);
 
-                album_col = album_col.push(text(&album.name).color(mocha::TEXT).size(15));
+            let names = shown
+                .iter()
+                .map(|(_, album)| album.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
 
-                body = body.push(
-                    container(album_col)
-                        .align_x(Horizontal::Center)
-                        .width(Length::Fill),
+            let mut album_col = Column::new()
+                .spacing(8)
+                .align_x(Horizontal::Center)
+                .padding(12)
+                .push(covers)
+                .push(text(names).color(mocha::TEXT).size(15));
+
+            if shown.len() > 1 {
+                album_col = album_col.push(
+                    text(format!("{} albums, shuffled together", shown.len()))
+                        .color(mocha::SURFACE1)
+                        .size(12),
                 );
             }
+
+            body = body.push(
+                container(album_col)
+                    .align_x(Horizontal::Center)
+                    .width(Length::Fill),
+            );
         }
 
         if let Some(h) = &self.active_image {
