@@ -382,7 +382,7 @@ impl ReflectionImage {
     ///
     /// The image is downscaled before blurring so the (otherwise expensive) blur pass
     /// runs over a handful of pixels rather than the full resolution photo.
-    pub fn blurred_background(&self) -> Handle {
+    pub fn blurred_background(&self) -> Self {
         const MAX_DIMENSION: u32 = 64;
         const BLUR_SIGMA: f32 = 6.0;
 
@@ -390,7 +390,7 @@ impl ReflectionImage {
             self.width, self.height, self.data.as_slice()
         ) {
             Some(buffer) => buffer,
-            None => return Handle::from_rgba(self.width, self.height, self.data.clone())
+            None => return self.clone()
         };
 
         let longest_side = self.width.max(self.height).max(1);
@@ -404,6 +404,6 @@ impl ReflectionImage {
         let blurred = image::imageops::blur(&small, BLUR_SIGMA);
 
         let (width, height) = blurred.dimensions();
-        Handle::from_rgba(width, height, blurred.into_raw())
+        Self { width, height, data: blurred.into_raw() }
     }
 }

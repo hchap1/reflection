@@ -3,10 +3,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use bytes::Bytes;
-use iced::widget::image::Handle;
-use iced::widget::{container, image, stack};
+use iced::widget::{container, Shader};
+use crate::display::slideshow::{Slide, Slideshow, Texture};
 use iced::{
-    ContentFit,
     Element,
     Length,
     Subscription,
@@ -137,7 +136,7 @@ pub struct LoadedSwitch {
     pub generation: u64,
     pub current_idx: usize,
     pub current: ReflectionImage,
-    pub background: Handle,
+    pub background: Texture,
     pub preview: ReflectionImage,
 }
 
@@ -147,8 +146,8 @@ pub struct LoadedSwitch {
 struct Fade {
     started: Instant,
     duration: std::time::Duration,
-    previous_handle: Handle,
-    previous_background: Handle,
+    previous_handle: Texture,
+    previous_background: Texture,
 }
 
 /// How long to keep drawing frames after a crossfade has finished.
@@ -260,17 +259,17 @@ pub struct Application {
     // Manage display
     pub photos_in_album: Arc<Mutex<Vec<Photo>>>,
     pub current_photo_idx: Option<usize>,
-    current_handle: Option<Handle>,
-    background_handle: Option<Handle>,
+    current_handle: Option<Texture>,
+    background_handle: Option<Texture>,
     next_photo_idx: Option<usize>,
     next_handle: Option<ReflectionImage>,
 
-    // GPU copies of the upcoming photo, drawn hidden so the renderer has
-    // already uploaded them when the crossfade starts. See `hidden_preload`.
-    // `next_gpu` pairs with `next_handle`; `switch_gpu` is the same handle
-    // carried through a switch in flight, with the index it belongs to.
-    next_gpu: Option<Handle>,
-    switch_gpu: Option<(usize, Handle)>,
+    // GPU-bound copies of the upcoming photo, uploaded ahead of time so the
+    // crossfade never waits on an upload (see `slideshow`). `next_gpu` pairs
+    // with `next_handle`; `switch_gpu` is the same texture carried through a
+    // switch in flight, with the index it belongs to.
+    next_gpu: Option<Texture>,
+    switch_gpu: Option<(usize, Texture)>,
 
     // Guards against overlapping / stale image switches (e.g. a switch that's
     // still decoding when the next tick fires, or one that belongs to an album
@@ -988,14 +987,14 @@ impl Application {
                         let derive_from = current_handle.clone();
                         let derived = tokio::task::spawn_blocking(move || {
                             let preview = derive_from.fitted(PREVIEW_SIZE);
-                            let background = preview.blurred_background();
+                            let background = Texture::new(preview.blurred_background());
                             (background, preview)
                         }).await;
 
                         let (background, preview) = match derived {
                             Ok(derived) => derived,
                             Err(_) => (
-                                current_handle.clone().into_iced(),
+                                Texture::new(current_handle.clone()),
                                 current_handle.clone()
                             )
                         };
@@ -1085,7 +1084,7 @@ impl Application {
                 // Discard a decode that belongs to an album since replaced
                 if generation == self.switch_generation {
                     self.next_photo_idx = Some(idx);
-                    self.next_gpu = Some(image.clone().into_iced());
+                    self.next_gpu = Some(Texture::new(image.clone()));
                     self.next_handle = Some(image);
                 }
 
@@ -1148,12 +1147,12 @@ impl Application {
                     }
                 };
 
-                // Use the handle the renderer already holds when this switch
-                // showed the preloaded photo. A new handle, even of identical
-                // pixels, would be a new texture to upload all over again.
+                // Use the texture already uploaded when this switch showed the
+                // preloaded photo. A new one, even of identical pixels, would
+                // be uploaded all over again.
                 let current_handle = match self.switch_gpu.take() {
                     Some((idx, handle)) if idx == current_idx => handle,
-                    _ => current.into_iced()
+                    _ => Texture::new(current)
                 };
 
                 // Start a crossfade from whatever is currently on screen. There
@@ -1434,46 +1433,31 @@ impl Application {
 
     /// View logic of the application
     ///
-    /// Renders the current photo centered over a full-screen, blurred copy of itself
-    /// so there is never a hard edge / letterboxed gap around images that don't match
-    /// the screen's aspect ratio.
-    ///
-    /// While a crossfade is running the outgoing photo is drawn underneath at full
-    /// opacity and the incoming one fades in on top of it, so the transition never
-    /// dips through a blank frame.
+    /// Renders the current photo centred over a full-screen, blurred copy of
+    /// itself, crossfading from the previous photo while a fade runs. The
+    /// whole frame is drawn by one shader pass; see `slideshow`.
     pub fn view(&self) -> Element<'_, Message> {
         match (&self.current_handle, &self.background_handle) {
             (Some(handle), Some(background)) => {
-                let mut layers: Vec<Element<'_, Message>> = Vec::new();
+                let current = Slide { photo: handle.clone(), backdrop: background.clone() };
 
-                let opacity = match &self.fade {
-                    Some(fade) => {
-                        layers.push(photo_layers(
-                            &fade.previous_background,
-                            &fade.previous_handle,
-                            1.0
-                        ));
-                        fade.progress()
-                    }
-                    None => 1.0
-                };
+                let previous = self.fade.as_ref().map(|fade| (
+                    Slide {
+                        photo: fade.previous_handle.clone(),
+                        backdrop: fade.previous_background.clone(),
+                    },
+                    fade.progress(),
+                ));
 
-                layers.push(photo_layers(background, handle, opacity));
-
-                // Drawn first, so underneath the opaque backdrop: invisible, but
-                // enough to make the renderer upload the photo ahead of time.
-                for preload in [self.next_gpu.as_ref(), self.switch_gpu.as_ref().map(|(_, h)| h)]
+                // The upcoming photo is uploaded as soon as it is decoded, so
+                // its crossfade never waits on it.
+                let preload = [self.next_gpu.as_ref(), self.switch_gpu.as_ref().map(|(_, t)| t)]
                     .into_iter()
                     .flatten()
-                {
-                    layers.insert(0, hidden_preload(preload));
-                }
+                    .cloned()
+                    .collect();
 
-                // Sized explicitly: a stack otherwise takes its size from its
-                // first layer, which is the 1 px preload whenever one is
-                // pending, and collapsing to it left the screen blank (white)
-                // until the next switch.
-                stack(layers)
+                Shader::new(Slideshow { current, previous, preload })
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
@@ -1486,49 +1470,6 @@ impl Application {
                 .into()
         }
     }
-}
-
-/// Draw `handle` as a single pixel, so the renderer uploads it now.
-///
-/// iced uploads an image to the GPU the first time it is drawn, and does so on
-/// a background worker for anything over 2 MiB — every display-sized photo —
-/// skipping the image until the upload lands. A photo first drawn when its
-/// crossfade begins was therefore missing for the opening frames: its blurred
-/// backdrop faded in over the old photo, then the photo popped in. Drawing the
-/// upcoming photo hidden during the quiet period before the switch means it is
-/// already resident when the fade starts. Drawing it every frame also keeps
-/// the renderer from evicting it as unused.
-fn hidden_preload<'a>(handle: &Handle) -> Element<'a, Message> {
-    image(handle.clone())
-        .width(Length::Fixed(1.0))
-        .height(Length::Fixed(1.0))
-        .into()
-}
-
-/// One photo as it is composited on screen: a blurred cover-fitted backdrop with
-/// the photo itself contained and centred over it, both at the given opacity so
-/// the pair fades as a single unit.
-fn photo_layers<'a>(
-    background: &Handle,
-    handle: &Handle,
-    opacity: f32,
-) -> Element<'a, Message> {
-    stack![
-        image(background)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .content_fit(ContentFit::Cover)
-            .opacity(opacity),
-        container(
-            image(handle)
-                .content_fit(ContentFit::Contain)
-                .opacity(opacity)
-        )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-    ].into()
 }
 
 /// Report each user whose access token could not be renewed.
