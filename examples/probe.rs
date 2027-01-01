@@ -27,13 +27,21 @@ async fn main() {
     let sender = node.clone_sender();
     let mut receiver = node.take_receiver().expect("receiver already taken");
 
-    for request in [
+    // `probe sleep` / `probe wake` switch the display's screen first
+    let mut requests = Vec::new();
+    match std::env::args().nth(1).as_deref() {
+        Some("sleep") => requests.push(ControlToDisplay::SetScreen(false)),
+        Some("wake") => requests.push(ControlToDisplay::SetScreen(true)),
+        _ => {}
+    }
+
+    for request in requests.into_iter().chain([
         ControlToDisplay::RequestUsers,
         ControlToDisplay::RequestAlbums,
         ControlToDisplay::RequestSyncStatus,
         ControlToDisplay::RequestSettings,
         ControlToDisplay::RequestActive,
-    ] {
+    ]) {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&request).expect("serialise");
         sender
             .send(SendPacket { data: Bytes::from_owner(bytes), destination: Destination::All })
@@ -65,6 +73,10 @@ async fn main() {
             ),
             ArchivedDisplayToControl::AppearanceInformation(appearance) => println!("appearance {appearance:?}"),
             ArchivedDisplayToControl::SettingsInformation(period, blur) => println!("timing period={period} blur={blur}"),
+            ArchivedDisplayToControl::ScreenStatus(on, manual) => println!("screen on={on} manual={manual}"),
+            ArchivedDisplayToControl::SyncLog(entry) if entry.text.as_str().starts_with("Screen") || entry.text.as_str().contains("the screen") => {
+                println!("log {}", entry.text.as_str())
+            },
             ArchivedDisplayToControl::SyncLog(_) => {},
             _ => {},
         }
