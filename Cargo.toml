@@ -18,6 +18,7 @@ tokio-stream = "0.1.18"
 bytes = "1.11.1"
 futures-util = "0.3.32"
 reqwest = "0.13.4"
+fs4 = "1.1.1"
 
 
 # Patched copies of dependencies, until the fixes are released upstream.

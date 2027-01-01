@@ -69,6 +69,19 @@ pub struct SyncStatus {
     pub last_errors: u32,
 }
 
+/// Disk space used by the display application, and left on its disk, in bytes
+#[derive(Clone, Copy, Debug, PartialEq, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct StorageUsage {
+    // Everything in the display's data directory: photos, database, downloads
+    pub reflection_bytes: u64,
+    // The photos alone (originals, thumbnails and display-sized copies)
+    pub photo_bytes: u64,
+    // Space left on the disk holding the data directory, for this user
+    pub disk_available: u64,
+    pub disk_total: u64,
+}
+
 /// One line of the display's sync activity log
 #[derive(Clone, Debug, PartialEq, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
@@ -222,4 +235,8 @@ pub enum DisplayToControl {
     // whatever this control application has or has not been sent. Sent after
     // each sync, as each download lands, and in answer to RequestAlbums.
     AlbumProgress(String, String, u32, u32),
+
+    // Disk space used and left on the display. Measured at start-up and after
+    // every sync; broadcast then, and sent in answer to RequestSyncStatus.
+    StorageUsage(StorageUsage),
 }

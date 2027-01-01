@@ -1,5 +1,7 @@
 use directories::ProjectDirs;
 
+use crate::backend::networking::network_message::StorageUsage;
+
 use std::{path::Path, sync::OnceLock};
 use std::path::PathBuf;
 use std::fs::create_dir_all;
@@ -69,6 +71,32 @@ impl Storage {
     /// Unwrap the STORAGE singleton
     pub fn get_storage<'a>() -> Res<&'a Storage> {
         STORAGE.get().ok_or(Error::FailedToAccessStorage)
+    }
+
+    /// Measure the space Reflection uses and the space left on its disk.
+    ///
+    /// Walks the whole data directory, so it is blocking: call it from a
+    /// blocking-friendly thread. A few thousand files take a fraction of a
+    /// second even on a Pi.
+    pub fn measure_usage(&self) -> Res<StorageUsage> {
+        fn directory_size(path: &Path) -> u64 {
+            let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+            entries
+                .flatten()
+                .map(|entry| match entry.metadata() {
+                    Ok(metadata) if metadata.is_dir() => directory_size(&entry.path()),
+                    Ok(metadata) => metadata.len(),
+                    Err(_) => 0,
+                })
+                .sum()
+        }
+
+        Ok(StorageUsage {
+            reflection_bytes: directory_size(&self.root),
+            photo_bytes: directory_size(&self.photos),
+            disk_available: fs4::available_space(&self.root)?,
+            disk_total: fs4::total_space(&self.root)?,
+        })
     }
 
     /// Getter for database path

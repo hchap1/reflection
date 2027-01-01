@@ -380,6 +380,9 @@ pub fn process_packet(
             let mut messages = vec![Message::Send(
                 DisplayToControl::SyncStatus(application.sync_status())
             )];
+            if let Some(usage) = application.storage_usage {
+                messages.push(Message::Send(DisplayToControl::StorageUsage(usage)));
+            }
             messages.extend(application.sync_log.iter().map(|(at, error, text)| {
                 Message::Send(DisplayToControl::SyncLog(SyncLogEntry {
                     secs_ago: now.saturating_duration_since(*at).as_secs(),

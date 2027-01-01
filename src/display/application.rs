@@ -32,7 +32,8 @@ use crate::backend::database::sql::SQL;
 use crate::backend::database::settings::Settings;
 use crate::backend::directories::image::{PREVIEW_SIZE, ReflectionImage};
 use crate::backend::networking::network_message::DisplayToControl;
-use crate::backend::networking::network_message::{SyncLogEntry, SyncPhase, SyncStatus};
+use crate::backend::networking::network_message::{StorageUsage, SyncLogEntry, SyncPhase, SyncStatus};
+use crate::backend::directories::storage::Storage;
 use crate::display::check_all::{SyncEvent, run_sync};
 use crate::display::process_packet::process_packet;
 use crate::error::Error;
@@ -107,6 +108,10 @@ pub enum Message {
 
     // Send the current SyncStatus to every control application
     BroadcastSyncStatus,
+
+    // Measure disk usage, and the measurement once taken
+    MeasureStorage,
+    StorageMeasured(StorageUsage),
 
     // Add photos newly recorded in the database to the album on screen:
     // (album_id, user_id, every photo the database holds for that album)
@@ -239,6 +244,9 @@ pub struct Application {
     // Counted by each sync and kept current as downloads land.
     pub album_counts: std::collections::HashMap<(String, String), (u32, u32)>,
 
+    // The latest disk usage measurement, if one has been taken
+    pub storage_usage: Option<StorageUsage>,
+
     // Cycle timing. `cycle_generation` and `first_delay` together identify the
     // current cycling timer; changing either rebuilds the subscription. They are
     // recomputed only when a photo changes or the period changes, so the
@@ -314,7 +322,8 @@ impl Application {
             next_sync_at: None,
             last_sync: None,
             sync_log: std::collections::VecDeque::new(),
-            album_counts: std::collections::HashMap::new()
+            album_counts: std::collections::HashMap::new(),
+            storage_usage: None
         }
     }
     
@@ -401,6 +410,7 @@ impl Application {
                 Task::batch(vec![
                     Task::done(Message::RestoreActiveAlbum),
                     Task::done(Message::RunAuthentication),
+                    Task::done(Message::MeasureStorage),
                     // Restore the persisted timing settings now the tables exist
                     Task::future(Settings::load())
                     .map(|res| match res {
@@ -640,7 +650,10 @@ impl Application {
                     self.last_sync = Some((now, new_photos, errors));
                     self.next_sync_at = Some(now + SYNC_INTERVAL);
 
-                    let mut tasks = vec![Task::done(Message::BroadcastSyncStatus)];
+                    let mut tasks = vec![
+                        Task::done(Message::BroadcastSyncStatus),
+                        Task::done(Message::MeasureStorage),
+                    ];
 
                     // Nothing was showing (an album whose photos had not
                     // downloaded yet): try now rather than at the next tick.
@@ -655,6 +668,23 @@ impl Application {
 
                     Task::batch(tasks)
                 },
+            },
+
+            Message::MeasureStorage => Task::future(async {
+                tokio::task::spawn_blocking(|| Storage::get_storage()?.measure_usage())
+                    .await
+                    .map_err(Error::from)?
+            }).map(|res| match res {
+                Ok(usage) => Message::StorageMeasured(usage),
+                Err(e) => Message::Error(e)
+            }),
+
+            Message::StorageMeasured(usage) => {
+                self.storage_usage = Some(usage);
+                if self.node.is_none() {
+                    return Task::none();
+                }
+                Task::done(Message::Send(DisplayToControl::StorageUsage(usage)))
             },
 
             Message::BroadcastSyncStatus => {

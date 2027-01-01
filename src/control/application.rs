@@ -21,7 +21,7 @@ use crate::{
         },
         database::sql::{Album, Photo},
         networking::network_message::{
-            ControlToDisplay, ObfuscatedUser, SyncLogEntry, SyncPhase, SyncStatus,
+            ControlToDisplay, ObfuscatedUser, StorageUsage, SyncLogEntry, SyncPhase, SyncStatus,
         },
     },
     control::process_packet::process_packet,
@@ -188,6 +188,9 @@ pub struct Application {
     // Per album (user_id, album_id), as counted by the display: photos
     // downloaded, photos listed
     pub album_counts: HashMap<(String, String), (u32, u32)>,
+
+    // Disk space on the display, as last reported
+    pub storage_usage: Option<StorageUsage>,
 }
 
 /// How the control application is currently faring against the display.
@@ -236,6 +239,7 @@ impl Default for Application {
             sync_log: VecDeque::new(),
             show_activity: false,
             album_counts: HashMap::new(),
+            storage_usage: None,
         }
     }
 }
@@ -645,6 +649,22 @@ impl Application {
                 false
             }
         };
+
+        // Disk space on the display
+        if let Some(usage) = &self.storage_usage {
+            let used_fraction = 1.0 - usage.disk_available as f64 / usage.disk_total.max(1) as f64;
+            row = row.push(
+                text(format!(
+                    "· Disk: photos {} · {} free of {}",
+                    format_bytes(usage.photo_bytes),
+                    format_bytes(usage.disk_available),
+                    format_bytes(usage.disk_total),
+                ))
+                // Flag a disk that is nearly full, before downloads start failing
+                .color(if used_fraction > 0.9 { mocha::RED } else { mocha::SURFACE1 })
+                .size(12),
+            );
+        }
 
         // Pressing it mid-sync still works (another sync follows), but the
         // label says so rather than implying nothing is happening.
@@ -1145,23 +1165,15 @@ impl Application {
     /// Thumbnails arrive one packet at a time — both in response to browsing an
     /// album and unprompted as downloads finish on the display — so this ratio
     /// climbs on its own and doubles as a download progress readout.
-    fn album_progress(&self, key: &(String, String)) -> (usize, Option<i64>) {
-        // The display's own count, when it has sent one, is authoritative:
-        // the thumbnails held here depend on what this application happened
-        // to be sent while connected.
-        if let Some((downloaded, listed)) = self.album_counts.get(key) {
-            return (*downloaded as usize, Some(*listed as i64));
+    fn album_progress(&self, key: &(String, String)) -> (Option<usize>, Option<i64>) {
+        // Only the display's own count says how much is downloaded. The
+        // thumbnails held here depend on what this application happened to be
+        // sent while connected, so they are no measure of it; until the
+        // display reports, only the album's size is shown.
+        match self.album_counts.get(key) {
+            Some((downloaded, listed)) => (Some(*downloaded as usize), Some(*listed as i64)),
+            None => (None, self.albums.get(key).and_then(|album| album.num_items)),
         }
-
-        let downloaded = self
-            .photo_thumbnails
-            .keys()
-            .filter(|(user_id, album_id, _)| *user_id == key.0 && *album_id == key.1)
-            .count();
-
-        let total = self.albums.get(key).and_then(|album| album.num_items);
-
-        (downloaded, total)
     }
 
     fn active_panel(&self) -> Element<'_, Message> {
@@ -1206,9 +1218,13 @@ impl Application {
         if let Some(key) = &self.browsing_album {
             let (downloaded, total) = self.album_progress(key);
 
-            let heading = match total {
-                Some(total) => format!("{downloaded} of {total} downloaded"),
-                None => format!("{downloaded} downloaded"),
+            let heading = match (downloaded, total) {
+                (Some(downloaded), Some(total)) if (downloaded as i64) < total => {
+                    format!("{downloaded} of {total} downloaded")
+                }
+                (Some(_), Some(total)) => format!("All {total} downloaded"),
+                (_, Some(total)) => format!("{total} photos"),
+                (_, None) => String::new(),
             };
 
             body = body.push(
@@ -1407,5 +1423,21 @@ fn countdown(secs: u64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+/// Bytes in the largest unit that keeps the number readable: "2.3 GB"
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }

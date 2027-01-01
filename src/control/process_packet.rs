@@ -8,6 +8,7 @@ use crate::backend::networking::network_message::ControlToDisplay;
 use crate::backend::networking::network_message::ObfuscatedUser;
 use crate::backend::networking::network_message::SyncLogEntry;
 use crate::backend::networking::network_message::SyncStatus;
+use crate::backend::networking::network_message::StorageUsage;
 use crate::display::process_packet::own_album;
 use crate::error::Res;
 use crate::control::application::Application;
@@ -183,6 +184,13 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
                 application.album_counts.insert(
                     (user_id.to_string(), album_id.to_string()),
                     (downloaded.to_native(), listed.to_native()),
+                );
+                Task::none()
+            },
+
+            ArchivedDisplayToControl::StorageUsage(usage) => {
+                application.storage_usage = Some(
+                    rkyv::deserialize::<StorageUsage, rkyv::rancor::Error>(usage)?
                 );
                 Task::none()
             },
