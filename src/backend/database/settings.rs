@@ -115,15 +115,12 @@ pub struct Overlays {
 impl Overlays {
     /// Read the overlay switches, treating a missing or unreadable row as off
     pub async fn load() -> Res<Self> {
-        let read = |key| async move {
-            Ok::<bool, Box<crate::error::Error>>(
-                SQL::select_setting_by_name(key).await?.as_deref() == Some("true")
-            )
-        };
+        let show_location = SQL::select_setting_by_name(SHOW_LOCATION_KEY).await?;
+        let show_date = SQL::select_setting_by_name(SHOW_DATE_KEY).await?;
 
         Ok(Self {
-            show_location: read(SHOW_LOCATION_KEY).await?,
-            show_date: read(SHOW_DATE_KEY).await?,
+            show_location: show_location.as_deref() == Some("true"),
+            show_date: show_date.as_deref() == Some("true"),
         })
     }
 
