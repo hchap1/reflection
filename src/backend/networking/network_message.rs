@@ -28,9 +28,9 @@ pub struct ObfuscatedUser {
 impl From<User> for ObfuscatedUser {
     fn from(user: User) -> Self {
         Self {
+            needs_sign_in: Authentication::needs_sign_in(&user.id),
             id: user.id,
             name: user.name,
-            needs_sign_in: Authentication::needs_sign_in(&user.id),
             email: user.email,
             expiry_date_time: user.expiry_date_time
         }
