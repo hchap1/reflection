@@ -15,7 +15,6 @@ use std::{collections::{HashMap, VecDeque}, sync::Arc};
 use lan_tcp::networking::node::{Destination, Node, RecvPacket, SendPacket};
 
 use crate::{
-    IDENTIFIER, PORT,
     backend::{
         database::settings::{
             self, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
@@ -241,7 +240,7 @@ impl Application {
         match message {
             Message::Initialise => {
                 Task::batch(vec![
-                    Task::future(Node::spawn_client(IDENTIFIER, PORT))
+                    Task::future(crate::control::discovery::connect_to_display())
                         .map(|res| match res {
                             Ok(node) => Message::NodeCreated(Arc::new(node)),
                             Err(e) => Message::Error(e.into()),

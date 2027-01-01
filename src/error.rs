@@ -93,6 +93,9 @@ pub enum Error {
 
     #[error("Signed in to a different account than the one being renewed: {}", .0)]
     WrongAccount(String),
+
+    #[error("No display application answered on the local network")]
+    DisplayNotFound,
 }
 
 impl From<sqlx::Error> for Error {

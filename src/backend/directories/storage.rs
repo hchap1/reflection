@@ -6,9 +6,9 @@ use std::fs::create_dir_all;
 
 use crate::error::{Error, Res};
 
-const QUALIFIER: &str = "com";
-const ORGANISATION: &str = "hchap1";
-const APPLICATION: &str = "reflection";
+pub const QUALIFIER: &str = "com";
+pub const ORGANISATION: &str = "hchap1";
+pub const APPLICATION: &str = "reflection";
 
 pub static STORAGE: OnceLock<Storage> = OnceLock::new();
 
