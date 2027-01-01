@@ -1439,7 +1439,14 @@ impl Application {
                     layers.insert(0, hidden_preload(preload));
                 }
 
-                stack(layers).into()
+                // Sized explicitly: a stack otherwise takes its size from its
+                // first layer, which is the 1 px preload whenever one is
+                // pending, and collapsing to it left the screen blank (white)
+                // until the next switch.
+                stack(layers)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
             }
             _ => container(iced::widget::text("No selected handle..."))
                 .width(Length::Fill)
