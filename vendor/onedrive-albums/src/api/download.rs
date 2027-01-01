@@ -22,7 +22,7 @@ pub async fn get_download_handle(
 
     // If the status indicates failure, don't bother with serde.
     if !res.status().is_success() {
-        Err(refused(res).await)?;
+        return Err(refused(res).await.into());
     }
 
     Ok(res.bytes_stream())
@@ -50,7 +50,7 @@ pub async fn get_jpeg_rendition_handle(
         .await?;
 
     if !res.status().is_success() {
-        Err(refused(res).await)?;
+        return Err(refused(res).await.into());
     }
 
     Ok(res.bytes_stream())
