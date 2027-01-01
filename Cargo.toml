@@ -19,9 +19,15 @@ futures-util = "0.3.32"
 reqwest = "0.13.4"
 
 
-# A patched copy of onedrive-albums 0.1.8, until the fixes are released upstream:
+# Patched copies of dependencies, until the fixes are released upstream.
+#
+# onedrive-albums 0.1.8, until the fixes are released upstream:
 # optional photo altitude, per-item album parsing (one odd item no longer loses
 # the rest of the album), JPEG renditions for formats such as HEIC, and logging
 # of refused token refreshes. See vendor/onedrive-albums.
 [patch.crates-io]
 onedrive-albums = { path = "vendor/onedrive-albums" }
+# A patched copy of udp_discovery 0.1.2 (used by lan_tcp): clients connect to the
+# address the server's reply came from, not the first address the server found
+# on any interface, which could be unreachable (e.g. its Tailscale address).
+udp_discovery = { path = "vendor/udp_discovery" }
