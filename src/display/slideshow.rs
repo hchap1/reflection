@@ -20,7 +20,7 @@
 //! uploaded once and released only when no longer drawn.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,8 +61,15 @@ pub struct Texture {
     id: u64,
     width: u32,
     height: u32,
+    // Long side over short side: 1 for a square, 1.33 for 4:3, 1.78 for 16:9
+    squareness: f32,
     pixels: Arc<Vec<u8>>,
 }
+
+/// Photos closer to square than this are always shown whole, even in fill
+/// mode: cropping them to a widescreen frame would cut away too much. A 4:3
+/// photo itself still fills.
+const FILL_MIN_SQUARENESS: f32 = 4.0 / 3.0 - 0.001;
 
 impl Texture {
     pub fn new(image: ReflectionImage) -> Self {
@@ -83,8 +90,15 @@ impl Texture {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             width,
             height,
+            squareness: width.max(height) as f32 / width.min(height).max(1) as f32,
             pixels: Arc::new(pixels),
         }
+    }
+
+    /// Whether fill mode may crop this photo to the screen (see
+    /// [`FILL_MIN_SQUARENESS`])
+    fn may_fill(&self) -> bool {
+        self.squareness >= FILL_MIN_SQUARENESS
     }
 }
 
@@ -103,17 +117,24 @@ pub struct Slide {
     pub location: Option<(f32, f32)>,
 }
 
-/// The program behind the `Shader` widget: what to draw this frame.
+/// The program behind the `Shader` widget: what to draw this frame, in one
+/// screen, or in one tile of the grid.
 pub struct Slideshow {
+    // Which screen or tile this is. Each keeps its own uniforms, so several
+    // can be drawn in one frame.
+    pub slot: usize,
     pub current: Slide,
-    // The outgoing slide while a crossfade runs, and how far it has got
-    pub previous: Option<(Slide, f32)>,
+    // While a crossfade runs: the outgoing slide (None to fade up from
+    // black), and how far the fade has got
+    pub previous: Option<(Option<Slide>, f32)>,
     // Textures to upload now, ahead of being shown
     pub preload: Vec<Texture>,
     pub show_map: bool,
     pub show_date: bool,
     // Cover the screen with the photo, cropping, rather than fit it whole
     pub fill: bool,
+    // Size of the overlays: 1 full screen, smaller in a tile
+    pub overlay_scale: f32,
 }
 
 impl<Message> shader::Program<Message> for Slideshow {
@@ -121,16 +142,21 @@ impl<Message> shader::Program<Message> for Slideshow {
     type Primitive = Frame;
 
     fn draw(&self, _state: &(), _cursor: mouse::Cursor, _bounds: Rectangle) -> Frame {
-        let (previous, progress) = match &self.previous {
-            Some((slide, progress)) => (slide.clone(), progress.clamp(0.0, 1.0)),
+        let (previous, previous_blank, progress) = match &self.previous {
+            Some((Some(slide), progress)) => (slide.clone(), false, progress.clamp(0.0, 1.0)),
+            // Fading up from black: the shader ignores the previous slot
+            Some((None, progress)) => (self.current.clone(), true, progress.clamp(0.0, 1.0)),
             // No fade: the current slide in both slots, fully shown
-            None => (self.current.clone(), 1.0),
+            None => (self.current.clone(), false, 1.0),
         };
 
         Frame {
+            slot: self.slot,
             current: self.current.clone(),
             previous,
+            previous_blank,
             progress,
+            overlay_scale: self.overlay_scale,
             preload: self.preload.clone(),
             show_map: self.show_map,
             show_date: self.show_date,
@@ -141,27 +167,40 @@ impl<Message> shader::Program<Message> for Slideshow {
 
 #[derive(Debug)]
 pub struct Frame {
+    slot: usize,
     current: Slide,
     previous: Slide,
+    previous_blank: bool,
     progress: f32,
+    overlay_scale: f32,
     preload: Vec<Texture>,
     show_map: bool,
     show_date: bool,
     fill: bool,
 }
 
-/// Matches `Uniforms` in the shader: eight vec4s.
-const UNIFORMS_SIZE: u64 = 8 * 16;
+/// Matches `Uniforms` in the shader: nine vec4s.
+const UNIFORMS_SIZE: u64 = 9 * 16;
 
 pub struct Pipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    uniforms: wgpu::Buffer,
     texture_format: wgpu::TextureFormat,
     srgb_output: bool,
     map: wgpu::TextureView,
     textures: HashMap<u64, wgpu::TextureView>,
+    slots: HashMap<usize, Slot>,
+    // What this frame has drawn or preloaded so far. Everything else is freed
+    // when the frame ends (see `trim`): with several tiles, one tile's
+    // textures must survive another tile's preparation.
+    used_textures: HashSet<u64>,
+    used_slots: HashSet<usize>,
+}
+
+/// One screen or tile's uniforms, and the bind group drawing it
+struct Slot {
+    uniforms: wgpu::Buffer,
     // The textures the bind group refers to, and the bind group itself
     bound: Option<([u64; 4], wgpu::BindGroup)>,
 }
@@ -251,13 +290,6 @@ impl shader::Pipeline for Pipeline {
             ..Default::default()
         });
 
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reflection slideshow"),
-            size: UNIFORMS_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         // Match how iced treats colour: with an sRGB surface, sample photos as
         // sRGB so the mix happens in linear light and is encoded on output;
         // otherwise pass the stored values straight through, as iced does.
@@ -274,13 +306,25 @@ impl shader::Pipeline for Pipeline {
             pipeline,
             layout,
             sampler,
-            uniforms,
             texture_format,
             srgb_output,
             map,
             textures: HashMap::new(),
-            bound: None,
+            slots: HashMap::new(),
+            used_textures: HashSet::new(),
+            used_slots: HashSet::new(),
         }
+    }
+
+    /// At the end of each frame: free the textures and tiles it did not use.
+    /// wgpu keeps a texture alive until the GPU has finished with it, so this
+    /// cannot pull one out from under a frame still in flight.
+    fn trim(&mut self) {
+        let used_textures = std::mem::take(&mut self.used_textures);
+        self.textures.retain(|id, _| used_textures.contains(id));
+
+        let used_slots = std::mem::take(&mut self.used_slots);
+        self.slots.retain(|slot, _| used_slots.contains(slot));
     }
 }
 
@@ -373,18 +417,20 @@ impl Pipeline {
     }
 }
 
-/// Where the map panel sits on a screen of the given size: (x0, y0, x1, y1)
-fn map_rect(screen: Size) -> [f32; 4] {
-    let x1 = screen.width - OVERLAY_MARGIN;
-    let y1 = screen.height - OVERLAY_MARGIN;
-    [x1 - MAP_SIZE.width, y1 - MAP_SIZE.height, x1, y1]
+/// Where the map panel sits on a screen (or tile) of the given size, with the
+/// overlays at the given scale: (x0, y0, x1, y1)
+fn map_rect(screen: Size, scale: f32) -> [f32; 4] {
+    let x1 = screen.width - OVERLAY_MARGIN * scale;
+    let y1 = screen.height - OVERLAY_MARGIN * scale;
+    [x1 - MAP_SIZE.width * scale, y1 - MAP_SIZE.height * scale, x1, y1]
 }
 
-/// Where the date plate sits on a screen of the given size: (x0, y0, x1, y1).
-/// [`date_plate`] places the date text in the same rectangle.
-fn date_rect(screen: Size) -> [f32; 4] {
-    let y1 = screen.height - OVERLAY_MARGIN;
-    [OVERLAY_MARGIN, y1 - DATE_SIZE.height, OVERLAY_MARGIN + DATE_SIZE.width, y1]
+/// Where the date plate sits: (x0, y0, x1, y1). [`date_plate`] places the
+/// date text in the same rectangle.
+fn date_rect(screen: Size, scale: f32) -> [f32; 4] {
+    let x0 = OVERLAY_MARGIN * scale;
+    let y1 = screen.height - OVERLAY_MARGIN * scale;
+    [x0, y1 - DATE_SIZE.height * scale, x0 + DATE_SIZE.width * scale, y1]
 }
 
 impl shader::Primitive for Frame {
@@ -407,18 +453,22 @@ impl shader::Primitive for Frame {
 
         for texture in drawn.iter().copied().chain(self.preload.iter()) {
             pipeline.upload(device, queue, texture);
+            pipeline.used_textures.insert(texture.id);
         }
+        pipeline.used_slots.insert(self.slot);
 
-        // Free every texture this frame neither draws nor preloads. wgpu
-        // keeps a texture alive until the GPU has finished with it, so this
-        // cannot pull it out from under a frame still in flight.
-        pipeline.textures.retain(|id, _| {
-            drawn.iter().any(|texture| texture.id == *id)
-                || self.preload.iter().any(|texture| texture.id == *id)
+        let slot = pipeline.slots.entry(self.slot).or_insert_with(|| Slot {
+            uniforms: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reflection slideshow"),
+                size: UNIFORMS_SIZE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            bound: None,
         });
 
         let ids = drawn.map(|texture| texture.id);
-        if pipeline.bound.as_ref().map(|(bound, _)| *bound) != Some(ids) {
+        if slot.bound.as_ref().map(|(bound, _)| *bound) != Some(ids) {
             let views = ids.map(|id| &pipeline.textures[&id]);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("reflection slideshow"),
@@ -426,7 +476,7 @@ impl shader::Primitive for Frame {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: pipeline.uniforms.as_entire_binding(),
+                        resource: slot.uniforms.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -439,7 +489,7 @@ impl shader::Primitive for Frame {
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pipeline.map) },
                 ],
             });
-            pipeline.bound = Some((ids, bind_group));
+            slot.bound = Some((ids, bind_group));
         }
 
         let dimensions = |slide: &Slide| [
@@ -458,24 +508,34 @@ impl shader::Primitive for Frame {
             None => ([0.0, 0.0], 0.0),
         };
         let (current_pin, current_has_pin) = pin(&self.current);
-        let (previous_pin, previous_has_pin) = pin(&self.previous);
+        let (previous_pin, previous_has_pin) = match self.previous_blank {
+            false => pin(&self.previous),
+            true => ([0.0, 0.0], 0.0),
+        };
 
         let screen = Size::new(bounds.width.max(1.0), bounds.height.max(1.0));
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let scale = self.overlay_scale;
 
-        let uniforms: [[f32; 4]; 8] = [
+        let uniforms: [[f32; 4]; 9] = [
             [screen.width, screen.height, self.progress, viewport.scale_factor() as f32],
             dimensions(&self.current),
             dimensions(&self.previous),
             [current_pin[0], current_pin[1], previous_pin[0], previous_pin[1]],
             [flag(self.show_map), flag(self.show_date), current_has_pin, previous_has_pin],
-            map_rect(screen),
-            date_rect(screen),
+            map_rect(screen, scale),
+            date_rect(screen, scale),
             [
                 flag(pipeline.srgb_output),
-                OVERLAY_RADIUS,
-                MAP_PADDING,
-                flag(self.fill),
+                OVERLAY_RADIUS * scale,
+                MAP_PADDING * scale,
+                0.0,
+            ],
+            [
+                flag(self.fill && self.current.photo.may_fill()),
+                flag(self.fill && self.previous.photo.may_fill()),
+                flag(self.previous_blank),
+                scale,
             ],
         ];
         let bytes: Vec<u8> = uniforms
@@ -483,11 +543,11 @@ impl shader::Primitive for Frame {
             .flatten()
             .flat_map(|value| value.to_ne_bytes())
             .collect();
-        queue.write_buffer(&pipeline.uniforms, 0, &bytes);
+        queue.write_buffer(&slot.uniforms, 0, &bytes);
     }
 
     fn draw(&self, pipeline: &Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let Some((_, bind_group)) = &pipeline.bound else {
+        let Some(Slot { bound: Some((_, bind_group)), .. }) = pipeline.slots.get(&self.slot) else {
             return true;
         };
         render_pass.set_pipeline(&pipeline.pipeline);
@@ -506,6 +566,7 @@ impl shader::Primitive for Frame {
 pub fn date_plate<'a, Message: 'a>(
     current: Option<String>,
     previous: Option<(String, f32)>,
+    scale: f32,
 ) -> iced::Element<'a, Message> {
     use iced::widget::{container, stack, text};
     use iced::{Color, Length};
@@ -513,12 +574,12 @@ pub fn date_plate<'a, Message: 'a>(
     let label = |date: String, alpha: f32| {
         container(
             text(date)
-                .size(22)
+                .size(22.0 * scale)
                 .color(Color { a: alpha, ..Color::WHITE }),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding([0.0, DATE_PADDING])
+        .padding([0.0, DATE_PADDING * scale])
         .align_left(Length::Fill)
         .center_y(Length::Fill)
     };
@@ -541,12 +602,12 @@ pub fn date_plate<'a, Message: 'a>(
 
     container(
         container(layers)
-            .width(Length::Fixed(DATE_SIZE.width))
-            .height(Length::Fixed(DATE_SIZE.height)),
+            .width(Length::Fixed(DATE_SIZE.width * scale))
+            .height(Length::Fixed(DATE_SIZE.height * scale)),
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .padding(OVERLAY_MARGIN)
+    .padding(OVERLAY_MARGIN * scale)
     .align_left(Length::Fill)
     .align_bottom(Length::Fill)
     .into()
@@ -616,8 +677,11 @@ struct Uniforms {
     // x0, y0, x1, y1 (logical px)
     map_rect: vec4<f32>,
     date_rect: vec4<f32>,
-    // sRGB output, corner radius, map padding, fill the screen
+    // sRGB output, corner radius, map padding (logical px), unused
     style: vec4<f32>,
+    // current photo fills, previous photo fills, previous is blank (fade up
+    // from black), overlay scale
+    slide: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -674,9 +738,9 @@ fn inside(p: vec2<f32>) -> bool {
 }
 
 // Where on a photo a screen position falls: fitted whole, or covering the
-// screen in fill mode (in which case every position is on the photo)
-fn place_photo(uv: vec2<f32>, image: vec2<f32>) -> vec2<f32> {
-    if (u.style.w > 0.5) {
+// screen when it fills (in which case every position is on the photo)
+fn place_photo(uv: vec2<f32>, image: vec2<f32>, fill: f32) -> vec2<f32> {
+    if (fill > 0.5) {
         return cover(uv, image);
     }
     return contain(uv, image);
@@ -714,8 +778,8 @@ fn pin_shape(p_in: vec2<f32>, r1: f32, r2: f32, h: f32) -> f32 {
     return dot(p, vec2<f32>(a, b)) - r1;
 }
 
-// Antialiased coverage of a shape from its signed distance, one physical
-// pixel wide
+// Antialiased coverage of a shape from its signed distance (logical px),
+// one physical pixel wide
 fn coverage(d: f32) -> f32 {
     return clamp(0.5 - d * u.screen.w, 0.0, 1.0);
 }
@@ -725,7 +789,8 @@ fn draw_pin(base: vec3<f32>, px: vec2<f32>, tip: vec2<f32>, alpha: f32) -> vec3<
     if (alpha <= 0.0) {
         return base;
     }
-    let p = vec2<f32>(px.x - tip.x, tip.y - px.y);
+    let s = u.slide.w;
+    let p = vec2<f32>(px.x - tip.x, tip.y - px.y) / s;
     let r1 = 0.6;
     let r2 = 5.5;
     let h = 9.0;
@@ -733,10 +798,11 @@ fn draw_pin(base: vec3<f32>, px: vec2<f32>, tip: vec2<f32>, alpha: f32) -> vec3<
     // Soft shadow, then a thin white rim, the pin, and a white centre dot
     let shadow = pin_shape(p - vec2<f32>(0.8, -1.4), r1, r2, h);
     var c = mix(base, vec3<f32>(0.0), alpha * 0.35 * clamp(0.5 - shadow / 2.5, 0.0, 1.0));
-    let d = pin_shape(p, r1, r2, h);
-    c = mix(c, colour(vec3<f32>(1.0)), alpha * coverage(d - 1.2));
+    // Distances back in logical px, for one-pixel antialiasing
+    let d = pin_shape(p, r1, r2, h) * s;
+    c = mix(c, colour(vec3<f32>(1.0)), alpha * coverage(d - 1.2 * s));
     c = mix(c, colour(vec3<f32>(1.0, 0.27, 0.33)), alpha * coverage(d));
-    c = mix(c, colour(vec3<f32>(1.0)), alpha * coverage(length(p - vec2<f32>(0.0, h)) - 2.0));
+    c = mix(c, colour(vec3<f32>(1.0)), alpha * coverage((length(p - vec2<f32>(0.0, h)) - 2.0) * s));
     return c;
 }
 
@@ -760,18 +826,21 @@ fn map_point(lon_lat: vec2<f32>, lo: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Explicit level-0 sampling: no derivatives, so sampling is well defined
     // whatever path a pixel takes through the branches.
-    let current_photo_uv = place_photo(in.uv, u.current.xy);
+    let current_photo_uv = place_photo(in.uv, u.current.xy, u.slide.x);
     var current = textureSampleLevel(current_backdrop, smp, cover(in.uv, u.current.zw), 0.0).rgb;
     let current_sharp = textureSampleLevel(current_photo, smp, current_photo_uv, 0.0).rgb;
     if (inside(current_photo_uv)) {
         current = current_sharp;
     }
 
-    let previous_photo_uv = place_photo(in.uv, u.previous.xy);
+    let previous_photo_uv = place_photo(in.uv, u.previous.xy, u.slide.y);
     var previous = textureSampleLevel(previous_backdrop, smp, cover(in.uv, u.previous.zw), 0.0).rgb;
     let previous_sharp = textureSampleLevel(previous_photo, smp, previous_photo_uv, 0.0).rgb;
     if (inside(previous_photo_uv)) {
         previous = previous_sharp;
+    }
+    if (u.slide.z > 0.5) {
+        previous = vec3<f32>(0.0);
     }
 
     let progress = u.screen.z;

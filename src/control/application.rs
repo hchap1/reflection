@@ -133,6 +133,7 @@ pub enum Message {
     // Overlay switches and shuffle, in the settings page
     ToggleLocation(bool),
     ToggleDate(bool),
+    ToggleTiles(bool),
     SetFillMode(FillMode),
     AppearanceReceived(Appearance),
     Shuffle,
@@ -538,6 +539,11 @@ impl Application {
 
             Message::ToggleDate(on) => {
                 self.appearance.show_date = on;
+                Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
+            }
+
+            Message::ToggleTiles(on) => {
+                self.appearance.tiles = on;
                 Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
             }
 
@@ -1049,12 +1055,18 @@ impl Application {
                             .align_y(Vertical::Center),
                     )
                     .push(
-                        text("Fit shows the whole photo over a blurred copy of itself; Fill covers the screen and crops what does not fit.")
+                        text("Fit shows the whole photo over a blurred copy of itself; Fill covers the screen and crops what does not fit. Photos closer to square than 4:3 are always shown whole.")
                             .color(mocha::SURFACE1)
                             .size(12),
                     )
                     .spacing(6),
             )
+            .push(overlay_switch(
+                "Tile 4 photos",
+                "Four photos at once in a 2×2 grid, one changing each period.",
+                self.appearance.tiles,
+                Message::ToggleTiles,
+            ))
             .push(overlay_switch(
                 "Location map",
                 "A small world map in the bottom right, pinned where each photo was taken. Hidden for photos that do not record a location.",

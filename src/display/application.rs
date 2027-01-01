@@ -148,15 +148,47 @@ pub struct LoadedSwitch {
     pub preview: ReflectionImage,
 }
 
-/// An in-progress crossfade from the previously displayed photo to the current
-/// one. The outgoing pair of handles is held here (rather than being dropped as
-/// soon as the new photo loads) so both can be drawn while the fade runs.
+/// A photo on screen: its textures, and its record for the overlays
+#[derive(Clone, Debug)]
+struct Shown {
+    photo: Texture,
+    backdrop: Texture,
+    record: Option<Photo>,
+}
+
+impl Shown {
+    fn slide(&self) -> Slide {
+        Slide {
+            photo: self.photo.clone(),
+            backdrop: self.backdrop.clone(),
+            location: self.record.as_ref().and_then(|photo| {
+                Some((photo.latitude? as f32, photo.longitude? as f32))
+            }),
+        }
+    }
+
+    fn date(&self) -> Option<String> {
+        self.record
+            .as_ref()
+            .map(|photo| slideshow::format_date(photo.created_date_time))
+    }
+}
+
+/// The grid of tile mode: two by two, with thin black gaps
+const TILE_COUNT: usize = 4;
+const TILE_GAP: f32 = 6.0;
+/// Overlays are drawn smaller in a tile than full screen
+const TILE_OVERLAY_SCALE: f32 = 0.6;
+
+/// An in-progress crossfade in one tile (the whole screen outside tile mode)
+/// from the photo previously there to the one there now. The outgoing photo
+/// is held here (rather than being dropped as soon as the new photo loads) so
+/// both can be drawn while the fade runs; None fades up from black.
 struct Fade {
     started: Instant,
     duration: std::time::Duration,
-    previous_handle: Texture,
-    previous_background: Texture,
-    previous_photo: Option<Photo>,
+    tile: usize,
+    previous: Option<Shown>,
 }
 
 /// How long to keep drawing frames after a crossfade has finished.
@@ -270,10 +302,11 @@ pub struct Application {
     // Manage display
     pub photos_in_album: Arc<Mutex<Vec<Photo>>>,
     pub current_photo_idx: Option<usize>,
-    current_handle: Option<Texture>,
-    background_handle: Option<Texture>,
-    // The photo on screen, for the date and location overlays
-    current_photo: Option<Photo>,
+    // The photos on screen: only `focus` outside tile mode, one per tile in
+    // it. `focus` is where the latest photo went; in tile mode each switch
+    // fills an empty tile, or replaces the one after `focus`.
+    tiles: [Option<Shown>; TILE_COUNT],
+    focus: usize,
     next_photo_idx: Option<usize>,
     next_handle: Option<ReflectionImage>,
 
@@ -311,15 +344,14 @@ impl Application {
             download_permit: Arc::new(Semaphore::new(4)),
             settings: Settings::default(),
             appearance: Appearance::default(),
-            current_photo: None,
             fade: None,
             last_switch: Instant::now(),
             cycle_generation: 0,
             first_delay: Settings::default().period_duration(),
             photos_in_album: Arc::new(Mutex::new(Vec::new())),
             current_photo_idx: None,
-            current_handle: None,
-            background_handle: None,
+            tiles: Default::default(),
+            focus: 0,
             next_photo_idx: None,
             next_handle: None,
             next_gpu: None,
@@ -559,13 +591,33 @@ impl Application {
 
             // Shown from the next frame; saved, then echoed to every control
             // application so their switches agree.
-            Message::ApplyAppearance(overlays) => {
-                self.appearance = overlays;
-                Task::future(async move { overlays.save().await })
+            Message::ApplyAppearance(appearance) => {
+                let was_tiled = self.appearance.tiles;
+                self.appearance = appearance;
+
+                let save = Task::future(async move { appearance.save().await })
                     .map(|res| match res {
                         Ok(saved) => Message::Send(DisplayToControl::AppearanceInformation(saved)),
                         Err(e) => Message::Error(e)
-                    })
+                    });
+
+                match (was_tiled, appearance.tiles) {
+                    // Leaving tile mode: the latest photo carries on full
+                    // screen, and the other tiles' photos are let go
+                    (true, false) => {
+                        let latest = self.tiles[self.focus].take();
+                        self.tiles = Default::default();
+                        self.tiles[0] = latest;
+                        self.focus = 0;
+                        self.fade = None;
+                        save
+                    }
+                    // Entering tile mode: start filling the empty tiles
+                    (false, true) if !self.switch_in_flight => {
+                        Task::batch(vec![save, Task::done(Message::LoadNextImage)])
+                    }
+                    _ => save,
+                }
             },
 
             // Reorder the album at random and switch straight to the first
@@ -582,7 +634,7 @@ impl Application {
                 fastrand::shuffle(&mut photos);
 
                 // Never "switch" to the photo already on screen
-                if let Some(on_screen) = &self.current_photo {
+                if let Some(on_screen) = self.tiles[self.focus].as_ref().and_then(|shown| shown.record.as_ref()) {
                     if photos[0].id == on_screen.id {
                         let last = photos.len() - 1;
                         photos.swap(0, last);
@@ -729,7 +781,7 @@ impl Application {
 
                     // Nothing was showing (an album whose photos had not
                     // downloaded yet): try now rather than at the next tick.
-                    if self.current_handle.is_none() {
+                    if self.nothing_shown() {
                         tasks.push(Task::done(Message::LoadNextImage));
                     }
 
@@ -941,9 +993,7 @@ impl Application {
                         // Nothing to show for this album — clear the display.
                         self.current_photo_idx = None;
                         self.next_photo_idx = None;
-                        self.current_handle = None;
-                        self.background_handle = None;
-                        self.current_photo = None;
+                        self.tiles = Default::default();
                         self.fade = None;
                     } else {
                         // Keep showing the previous image (if any) until the new
@@ -1234,26 +1284,45 @@ impl Application {
                     _ => Texture::new(current)
                 };
 
-                // Start a crossfade from whatever is currently on screen. There
-                // is nothing to fade from on the very first photo, so that one
-                // appears immediately rather than fading up from a blank screen.
-                self.fade = match (self.current_handle.take(), self.background_handle.take()) {
-                    (Some(previous_handle), Some(previous_background)) => Some(Fade {
+                // Full screen the photo replaces the one on screen. In tile
+                // mode it fills the first empty tile, else the tile after the
+                // last one changed, so the tiles take turns.
+                let tiled = self.appearance.tiles;
+                let target = match tiled {
+                    false => self.focus,
+                    true => self.tiles
+                        .iter()
+                        .position(Option::is_none)
+                        .unwrap_or((self.focus + 1) % TILE_COUNT),
+                };
+
+                // Crossfade from whatever was there. The very first photo full
+                // screen appears at once rather than fading up from a blank
+                // screen; an empty tile fades up from black.
+                let previous = self.tiles[target].take();
+                self.fade = match (&previous, tiled) {
+                    (None, false) => None,
+                    _ => Some(Fade {
                         started: Instant::now(),
                         duration: self.settings.blur_duration(),
-                        previous_handle,
-                        previous_background,
-                        previous_photo: self.current_photo.take()
+                        tile: target,
+                        previous,
                     }),
-                    _ => None
                 };
-                self.current_photo = shown_photo;
 
                 let fading = self.fade.is_some();
 
-                self.background_handle = Some(background);
+                self.tiles[target] = Some(Shown {
+                    photo: current_handle,
+                    backdrop: background,
+                    record: shown_photo,
+                });
+                self.focus = target;
                 self.current_photo_idx = Some(current_idx);
-                self.current_handle = Some(current_handle);
+
+                // Fill the rest of the grid straight away, rather than one
+                // tile per period
+                let fill_grid = tiled && self.tiles.iter().any(Option::is_none);
                 // The cached decode has been consumed by this switch
                 self.next_photo_idx = None;
                 self.next_handle = None;
@@ -1268,7 +1337,12 @@ impl Application {
                 // With a crossfade running, the lookahead decode waits until it
                 // finishes (see FadeTick) so the animation gets the CPU. Without
                 // one there is nothing to protect, so start immediately.
-                if fading {
+                if fill_grid {
+                    Task::batch(vec![
+                        Task::done(message),
+                        Task::done(Message::LoadNextImage)
+                    ])
+                } else if fading {
                     Task::done(message)
                 } else {
                     Task::batch(vec![
@@ -1368,7 +1442,7 @@ impl Application {
                     });
 
                 if self.node.is_none() {
-                    return if self.current_handle.is_none() {
+                    return if self.nothing_shown() {
                         Task::done(Message::LoadNextImage)
                     } else {
                         Task::none()
@@ -1389,7 +1463,7 @@ impl Application {
                 announcements.push(Task::done(Message::SendThumbnail(photo)));
                 let announce = Task::batch(announcements);
 
-                if self.current_handle.is_none() {
+                if self.nothing_shown() {
                     Task::batch(vec![announce, Task::done(Message::LoadNextImage)])
                 } else {
                     announce
@@ -1520,78 +1594,114 @@ impl Application {
 
     /// View logic of the application
     ///
-    /// Renders the current photo centred over a full-screen, blurred copy of
-    /// itself, crossfading from the previous photo while a fade runs. The
-    /// whole frame is drawn by one shader pass; see `slideshow`.
+    /// Renders the photo on screen (or, in tile mode, four in a grid), each
+    /// fitted or filled with its blurred surround, crossfading from the one
+    /// before while a fade runs. Each screen or tile is drawn by one shader
+    /// pass; see `slideshow`.
     pub fn view(&self) -> Element<'_, Message> {
-        match (&self.current_handle, &self.background_handle) {
-            (Some(handle), Some(background)) => {
-                let location = |photo: &Option<Photo>| photo.as_ref().and_then(|photo| {
-                    Some((photo.latitude? as f32, photo.longitude? as f32))
-                });
-                let date = |photo: &Option<Photo>| photo
-                    .as_ref()
-                    .map(|photo| slideshow::format_date(photo.created_date_time));
-
-                let current = Slide {
-                    photo: handle.clone(),
-                    backdrop: background.clone(),
-                    location: location(&self.current_photo),
-                };
-
-                let previous = self.fade.as_ref().map(|fade| (
-                    Slide {
-                        photo: fade.previous_handle.clone(),
-                        backdrop: fade.previous_background.clone(),
-                        location: location(&fade.previous_photo),
-                    },
-                    fade.progress(),
-                ));
-
-                // The upcoming photo is uploaded as soon as it is decoded, so
-                // its crossfade never waits on it.
-                let preload = [self.next_gpu.as_ref(), self.switch_gpu.as_ref().map(|(_, t)| t)]
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect();
-
-                let photo = Shader::new(Slideshow {
-                    current,
-                    previous,
-                    preload,
-                    show_map: self.appearance.show_location,
-                    show_date: self.appearance.show_date,
-                    fill: self.appearance.fill == crate::backend::database::settings::FillMode::Fill,
-                })
-                    .width(Length::Fill)
-                    .height(Length::Fill);
-
-                if !self.appearance.show_date {
-                    return photo.into();
-                }
-
-                // The date's plate is drawn by the shader; its text is laid
-                // over it here, in the same fixed rectangle.
-                let date_text = slideshow::date_plate(
-                    date(&self.current_photo),
-                    self.fade.as_ref().and_then(|fade| {
-                        Some((date(&fade.previous_photo)?, fade.progress()))
-                    }),
-                );
-
-                iced::widget::stack![photo, date_text]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            }
-            _ => container(iced::widget::text("No selected handle..."))
+        if self.nothing_shown() {
+            return container(iced::widget::text("No selected handle..."))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
-                .into()
+                .into();
         }
+
+        // The upcoming photo is uploaded as soon as it is decoded, so its
+        // crossfade never waits on it.
+        let preload: Vec<Texture> = [self.next_gpu.as_ref(), self.switch_gpu.as_ref().map(|(_, t)| t)]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+
+        if !self.appearance.tiles {
+            return self.tile_view(self.focus, 1.0, preload);
+        }
+
+        // Two by two. The preload rides along with the first tile drawn.
+        let mut preload = Some(preload);
+        let mut cells: Vec<Element<'_, Message>> = (0..TILE_COUNT)
+            .map(|tile| {
+                let preload = match self.tiles[tile] {
+                    Some(_) => preload.take().unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                self.tile_view(tile, TILE_OVERLAY_SCALE, preload)
+            })
+            .collect();
+        let bottom: Vec<_> = cells.split_off(2);
+
+        container(
+            iced::widget::Column::new()
+                .push(iced::widget::Row::from_vec(cells).spacing(TILE_GAP).height(Length::Fill))
+                .push(iced::widget::Row::from_vec(bottom).spacing(TILE_GAP).height(Length::Fill))
+                .spacing(TILE_GAP),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Color::BLACK.into()),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// One tile (or the whole screen): its photo, a crossfade into it if one
+    /// is running there, and its overlays at the given scale.
+    fn tile_view(&self, tile: usize, overlay_scale: f32, preload: Vec<Texture>) -> Element<'_, Message> {
+        let Some(shown) = &self.tiles[tile] else {
+            return container(iced::widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Color::BLACK.into()),
+                    ..Default::default()
+                })
+                .into();
+        };
+
+        let fade = self.fade.as_ref().filter(|fade| fade.tile == tile);
+
+        let photo = Shader::new(Slideshow {
+            slot: tile,
+            current: shown.slide(),
+            previous: fade.map(|fade| (fade.previous.as_ref().map(Shown::slide), fade.progress())),
+            preload,
+            show_map: self.appearance.show_location,
+            show_date: self.appearance.show_date,
+            fill: self.appearance.fill == crate::backend::database::settings::FillMode::Fill,
+            overlay_scale,
+        })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if !self.appearance.show_date {
+            return photo.into();
+        }
+
+        // The date's plate is drawn by the shader; its text is laid over it
+        // here, in the same fixed rectangle. Fading up from black, the date
+        // fades in from nothing.
+        let date_text = slideshow::date_plate(
+            shown.date(),
+            fade.map(|fade| (
+                fade.previous.as_ref().and_then(Shown::date).unwrap_or_default(),
+                fade.progress(),
+            )),
+            overlay_scale,
+        );
+
+        iced::widget::stack![photo, date_text]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Whether no photo is on screen at all
+    fn nothing_shown(&self) -> bool {
+        self.tiles.iter().all(Option::is_none)
     }
 }
 

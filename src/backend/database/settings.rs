@@ -27,6 +27,7 @@ pub const BLUR_DURATION_KEY: &str = "blur_duration";
 pub const SHOW_LOCATION_KEY: &str = "show_location";
 pub const SHOW_DATE_KEY: &str = "show_date";
 pub const FILL_MODE_KEY: &str = "fill_mode";
+pub const TILES_KEY: &str = "tiles";
 
 /// The largest crossfade permitted for a given period.
 ///
@@ -147,6 +148,8 @@ pub struct Appearance {
     pub show_location: bool,
     pub show_date: bool,
     pub fill: FillMode,
+    // Four photos at once, in a 2x2 grid
+    pub tiles: bool,
 }
 
 impl Appearance {
@@ -155,6 +158,7 @@ impl Appearance {
         let show_location = SQL::select_setting_by_name(SHOW_LOCATION_KEY).await?;
         let show_date = SQL::select_setting_by_name(SHOW_DATE_KEY).await?;
         let fill = SQL::select_setting_by_name(FILL_MODE_KEY).await?;
+        let tiles = SQL::select_setting_by_name(TILES_KEY).await?;
 
         Ok(Self {
             show_location: show_location.as_deref() == Some("true"),
@@ -163,6 +167,7 @@ impl Appearance {
                 .into_iter()
                 .find(|mode| fill.as_deref() == Some(mode.key()))
                 .unwrap_or_default(),
+            tiles: tiles.as_deref() == Some("true"),
         })
     }
 
@@ -170,6 +175,7 @@ impl Appearance {
         SQL::insert_or_update_setting(SHOW_LOCATION_KEY, &self.show_location.to_string()).await?;
         SQL::insert_or_update_setting(SHOW_DATE_KEY, &self.show_date.to_string()).await?;
         SQL::insert_or_update_setting(FILL_MODE_KEY, self.fill.key()).await?;
+        SQL::insert_or_update_setting(TILES_KEY, &self.tiles.to_string()).await?;
         Ok(*self)
     }
 }
