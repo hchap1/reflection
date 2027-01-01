@@ -1,5 +1,6 @@
 //! Connect to the display application and print the state it reports: users,
-//! albums, per-album progress, sync status and disk usage.
+//! albums, per-album progress, sync status, disk usage, the albums shown,
+//! timing and appearance.
 //!
 //! A diagnostic for checking the display without the control application's
 //! window: `cargo run --release --example probe`.
@@ -30,6 +31,8 @@ async fn main() {
         ControlToDisplay::RequestUsers,
         ControlToDisplay::RequestAlbums,
         ControlToDisplay::RequestSyncStatus,
+        ControlToDisplay::RequestSettings,
+        ControlToDisplay::RequestActive,
     ] {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&request).expect("serialise");
         sender
@@ -57,6 +60,11 @@ async fn main() {
             ),
             ArchivedDisplayToControl::SyncStatus(status) => println!("sync {status:?}"),
             ArchivedDisplayToControl::StorageUsage(usage) => println!("storage {usage:?}"),
+            ArchivedDisplayToControl::SelectedAlbums(albums) => println!(
+                "showing {:?}", albums.iter().map(|album| album.name.as_str()).collect::<Vec<_>>()
+            ),
+            ArchivedDisplayToControl::AppearanceInformation(appearance) => println!("appearance {appearance:?}"),
+            ArchivedDisplayToControl::SettingsInformation(period, blur) => println!("timing period={period} blur={blur}"),
             ArchivedDisplayToControl::SyncLog(_) => {},
             _ => {},
         }
