@@ -278,6 +278,24 @@ async fn photos_missing_files() -> Res<Vec<Photo>> {
     Ok(missing)
 }
 
+/// How many times a download refused for sending too many requests is tried
+/// again, waiting twice as long each time from the first delay.
+const THROTTLE_RETRIES: u32 = 4;
+const THROTTLE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether OneDrive refused a request for arriving too fast (429) or for
+/// being briefly unavailable (503): both clear up if the request is repeated
+/// a little later.
+fn is_throttled(error: &Error) -> bool {
+    use onedrive_albums::api::OnedriveError;
+    match error {
+        Error::OneDriveError(onedrive_albums::error::Error::OnedriveError(error)) => {
+            matches!(**error, OnedriveError::Refused(429 | 503, _))
+        },
+        _ => false,
+    }
+}
+
 /// Download `photos`, at most as many at once as `download_permit` allows,
 /// reporting each as it completes.
 async fn download_all(photos: Vec<Photo>, download_permit: Arc<Semaphore>, reporter: &mut Reporter) {
@@ -285,35 +303,48 @@ async fn download_all(photos: Vec<Photo>, download_permit: Arc<Semaphore>, repor
     reporter.log(format!("Downloading {total} photo(s)"));
     reporter.phase(SyncPhase::Downloading(0, 0, total));
 
-    // One access token per user, fetched before any download starts
-    let mut tokens: HashMap<String, Res<String>> = HashMap::new();
+    // Each photo's owner, looked up once
+    let mut users: HashMap<String, Res<User>> = HashMap::new();
     for photo in &photos {
-        if tokens.contains_key(&photo.user_id) {
-            continue;
+        if !users.contains_key(&photo.user_id) {
+            let user = SQL::select_user_by_id(photo.user_id.clone())
+                .await
+                .and_then(|user| user.ok_or(Error::NoSuchUserInDatabase));
+            users.insert(photo.user_id.clone(), user);
         }
-        let token = async {
-            let mut user = SQL::select_user_by_id(photo.user_id.clone())
-                .await?
-                .ok_or(Error::NoSuchUserInDatabase)?;
-            Authentication::get_access_token(&mut user).await
-        }.await;
-        tokens.insert(photo.user_id.clone(), token);
     }
 
     let mut downloads = JoinSet::new();
     let (mut done, mut failed) = (0, 0);
 
     for photo in photos {
-        match tokens.get(&photo.user_id) {
-            Some(Ok(token)) => {
-                let token = token.clone();
+        match users.get(&photo.user_id) {
+            Some(Ok(user)) => {
+                let user = user.clone();
                 let permit = download_permit.clone();
                 downloads.spawn(async move {
-                    let result = async {
-                        let permit = permit.acquire_owned().await?;
-                        ReflectionImage::download(permit, token, photo.clone()).await
-                    }.await;
-                    (photo, result)
+                    let mut retries = 0;
+                    loop {
+                        let result = async {
+                            let permit = permit.clone().acquire_owned().await?;
+
+                            // Fetched per download rather than once up front: a
+                            // large album takes longer to download than an
+                            // access token lasts, and this renews it as needed.
+                            let mut user = user.clone();
+                            let token = Authentication::get_access_token(&mut user).await?;
+
+                            ReflectionImage::download(permit, token, photo.clone()).await
+                        }.await;
+
+                        match result {
+                            Err(error) if is_throttled(&error) && retries < THROTTLE_RETRIES => {
+                                tokio::time::sleep(THROTTLE_FIRST_DELAY * 2_u32.pow(retries)).await;
+                                retries += 1;
+                            },
+                            result => return (photo, result, retries),
+                        }
+                    }
                 });
             },
             Some(Err(error)) => {
@@ -328,12 +359,19 @@ async fn download_all(photos: Vec<Photo>, download_permit: Arc<Semaphore>, repor
 
     while let Some(joined) = downloads.join_next().await {
         match joined {
-            Ok((photo, Ok(()))) => {
+            Ok((photo, Ok(()), retries)) => {
                 done += 1;
-                reporter.log(format!("Downloaded {}", photo.name));
+                if retries == 0 {
+                    reporter.log(format!("Downloaded {}", photo.name));
+                } else {
+                    reporter.log(format!(
+                        "Downloaded {} (after {retries} retry/retries: OneDrive asked to slow down)",
+                        photo.name
+                    ));
+                }
                 reporter.send(SyncEvent::Downloaded(photo));
             },
-            Ok((photo, Err(error))) => {
+            Ok((photo, Err(error), _)) => {
                 failed += 1;
                 reporter.error(format!("Could not download {}: {error}", photo.name));
             },

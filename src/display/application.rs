@@ -282,7 +282,9 @@ impl Application {
         Self {
             node: None,
             active_album: None,
-            download_permit: Arc::new(Semaphore::new(10)),
+            // Kept low: OneDrive starts refusing requests (429) well before ten
+            // full-size downloads at once, and the Pi gains little from more.
+            download_permit: Arc::new(Semaphore::new(4)),
             settings: Settings::default(),
             fade: None,
             last_switch: Instant::now(),
