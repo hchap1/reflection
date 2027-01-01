@@ -11,7 +11,19 @@ pub mod drive;
 #[derive(Clone, Debug)]
 pub enum OnedriveError {
     BadStatus,
-    MissingImageMetadata
+    MissingImageMetadata,
+
+    /// A request the API refused: the HTTP status and the start of its reply
+    Refused(u16, String)
+}
+
+/// The error for a refused response, keeping the status and enough of the
+/// reply to say why
+pub(crate) async fn refused(res: reqwest::Response) -> OnedriveError {
+    let status = res.status().as_u16();
+    let mut body = res.text().await.unwrap_or_default();
+    body.truncate(300);
+    OnedriveError::Refused(status, body)
 }
 
 pub async fn make_request<T: DeserializeOwned>(url: &str, access_token: String, parameters: Vec<(String, String)>) -> Res<T> {

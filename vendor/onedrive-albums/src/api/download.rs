@@ -1,6 +1,6 @@
 use hyper::body::Bytes;
 use reqwest::Client;
-use crate::{api::OnedriveError, error::Res};
+use crate::{api::refused, error::Res};
 
 const ITEMS_ENDPOINT: &str = "https://graph.microsoft.com/v1.0/me/drive/items/";
 
@@ -22,7 +22,7 @@ pub async fn get_download_handle(
 
     // If the status indicates failure, don't bother with serde.
     if !res.status().is_success() {
-        Err(OnedriveError::BadStatus)?;
+        Err(refused(res).await)?;
     }
 
     Ok(res.bytes_stream())
@@ -42,14 +42,15 @@ pub async fn get_jpeg_rendition_handle(
 ) -> Res<impl futures_core::Stream<Item = reqwest::Result<Bytes>>> {
     let client = Client::new();
 
-    // A custom size without the "c" prefix scales to fit rather than cropping
-    let res = client.get(format!("{ITEMS_ENDPOINT}{photo_id}/thumbnails/0/{width}x{height}/content"))
+    // "c{w}x{h}" scales to fit within the box, keeping the aspect ratio
+    // ("c{w}x{h}_crop" would crop to fill it instead)
+    let res = client.get(format!("{ITEMS_ENDPOINT}{photo_id}/thumbnails/0/c{width}x{height}/content"))
         .bearer_auth(access_token.as_str())
         .send()
         .await?;
 
     if !res.status().is_success() {
-        Err(OnedriveError::BadStatus)?;
+        Err(refused(res).await)?;
     }
 
     Ok(res.bytes_stream())
