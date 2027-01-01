@@ -200,6 +200,10 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
                 Task::done(Message::SyncLogReceived(entry))
             },
 
+            ArchivedDisplayToControl::OverlayInformation(show_location, show_date) => {
+                Task::done(Message::OverlaysReceived(*show_location, *show_date))
+            },
+
             ArchivedDisplayToControl::SettingsInformation(period, blur_duration) => {
                 Task::done(Message::SettingsReceived(
                     period.to_native(),

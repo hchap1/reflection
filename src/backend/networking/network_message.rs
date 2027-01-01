@@ -170,6 +170,13 @@ pub enum ControlToDisplay {
     // Start a sync now rather than waiting for the next scheduled one. If one
     // is already running, another follows straight after it.
     SyncNow,
+
+    // Turn the overlays on or off: (show location map, show date).
+    // Applied at once, saved, and echoed back as OverlayInformation.
+    SetOverlays(bool, bool),
+
+    // Shuffle the active album's order and switch to a random photo now
+    Shuffle,
 }
 
 #[derive(Clone, Debug, Archive, Serialize, Deserialize)]
@@ -239,4 +246,8 @@ pub enum DisplayToControl {
     // Disk space used and left on the display. Measured at start-up and after
     // every sync; broadcast then, and sent in answer to RequestSyncStatus.
     StorageUsage(StorageUsage),
+
+    // Which overlays are on: (show location map, show date). Sent in answer
+    // to RequestSettings, and to every control application when they change.
+    OverlayInformation(bool, bool),
 }

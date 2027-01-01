@@ -2,7 +2,7 @@ use bytes::Bytes;
 use iced::{
     alignment::{Horizontal, Vertical},
     widget::{
-        button, checkbox, container, image, image::Handle,
+        button, checkbox, container, image, image::Handle, toggler,
         mouse_area, slider, text, text_input, Column, Row, Scrollable, Space,
     },
     Background, Border, Color, Element, Length, Padding, Subscription, Task,
@@ -17,7 +17,7 @@ use lan_tcp::networking::node::{Destination, Node, RecvPacket, SendPacket};
 use crate::{
     backend::{
         database::settings::{
-            self, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
+            self, Overlays, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
         },
         database::sql::{Album, Photo},
         networking::network_message::{
@@ -129,6 +129,12 @@ pub enum Message {
     CommitSettings,
     SettingsReceived(f32, f32),
 
+    // Overlay switches and shuffle, in the settings page
+    ToggleLocation(bool),
+    ToggleDate(bool),
+    OverlaysReceived(bool, bool),
+    Shuffle,
+
     // Synchronisation
     SyncNow,
     OpenActivity,
@@ -162,6 +168,7 @@ pub struct Application {
     // Timing settings as last confirmed by the display application, and whether
     // the settings page is open.
     pub settings: Settings,
+    pub overlays: Overlays,
     pub show_settings: bool,
 
     // Connection liveness. `last_seen` is the moment the most recent packet of
@@ -229,6 +236,7 @@ impl Default for Application {
             hovered_user: None,
             browsing_album: None,
             settings: Settings::default(),
+            overlays: Overlays::default(),
             show_settings: false,
             last_seen: None,
             waiting_since: None,
@@ -504,6 +512,31 @@ impl Application {
             }
 
             Message::SyncNow => Task::done(Message::Send(ControlToDisplay::SyncNow)),
+
+            // Sent at once: the display shows the change on its next frame
+            Message::ToggleLocation(on) => {
+                self.overlays.show_location = on;
+                Task::done(Message::Send(ControlToDisplay::SetOverlays(
+                    self.overlays.show_location,
+                    self.overlays.show_date,
+                )))
+            }
+
+            Message::ToggleDate(on) => {
+                self.overlays.show_date = on;
+                Task::done(Message::Send(ControlToDisplay::SetOverlays(
+                    self.overlays.show_location,
+                    self.overlays.show_date,
+                )))
+            }
+
+            // What the display actually saved
+            Message::OverlaysReceived(show_location, show_date) => {
+                self.overlays = Overlays { show_location, show_date };
+                Task::none()
+            }
+
+            Message::Shuffle => Task::done(Message::Send(ControlToDisplay::Shuffle)),
 
             Message::OpenActivity => {
                 self.show_activity = true;
@@ -972,6 +1005,55 @@ impl Application {
             )
             .spacing(6);
 
+        let overlay_switch = |label: &'static str, hint: &'static str, on: bool, message: fn(bool) -> Message| {
+            Column::new()
+                .push(
+                    Row::new()
+                        .push(text(label).color(mocha::TEXT).size(15))
+                        .push(Space::new().width(Length::Fill))
+                        .push(toggler(on).on_toggle(message).size(20))
+                        .align_y(Vertical::Center),
+                )
+                .push(text(hint).color(mocha::SURFACE1).size(12))
+                .spacing(6)
+        };
+
+        let display_rows = Column::new()
+            .push(overlay_switch(
+                "Location map",
+                "A small world map in the bottom right, pinned where each photo was taken (when the photo records it).",
+                self.overlays.show_location,
+                Message::ToggleLocation,
+            ))
+            .push(overlay_switch(
+                "Date",
+                "The date each photo was taken, DD/MM/YYYY, in the bottom left.",
+                self.overlays.show_date,
+                Message::ToggleDate,
+            ))
+            .push(
+                Column::new()
+                    .push(
+                        Row::new()
+                            .push(text("Order").color(mocha::TEXT).size(15))
+                            .push(Space::new().width(Length::Fill))
+                            .push(
+                                button(text("Shuffle now").size(12))
+                                    .on_press(Message::Shuffle)
+                                    .style(pill_button_style(mocha::BLUE, mocha::MAUVE))
+                                    .padding([6, 12]),
+                            )
+                            .align_y(Vertical::Center),
+                    )
+                    .push(
+                        text("Puts the album in a new random order and switches to a random photo straight away.")
+                            .color(mocha::SURFACE1)
+                            .size(12),
+                    )
+                    .spacing(6),
+            )
+            .spacing(20);
+
         let page = container(
             Column::new()
                 .push(
@@ -988,6 +1070,7 @@ impl Application {
                 )
                 .push(period_row)
                 .push(blur_row)
+                .push(display_rows)
                 .push(
                     Row::new()
                         .push(Space::new().width(Length::Fill))

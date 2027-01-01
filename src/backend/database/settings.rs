@@ -22,6 +22,8 @@ pub const BLUR_DEFAULT: f32 = 1.0;
 
 pub const PERIOD_KEY: &str = "period";
 pub const BLUR_DURATION_KEY: &str = "blur_duration";
+pub const SHOW_LOCATION_KEY: &str = "show_location";
+pub const SHOW_DATE_KEY: &str = "show_date";
 
 /// The largest crossfade permitted for a given period.
 ///
@@ -99,6 +101,36 @@ impl Settings {
 
     pub fn blur_duration(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f32(self.blur_duration)
+    }
+}
+
+/// What is drawn over the photos: a world map pinned where each photo was
+/// taken, and the date it was taken. Both off unless turned on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Overlays {
+    pub show_location: bool,
+    pub show_date: bool,
+}
+
+impl Overlays {
+    /// Read the overlay switches, treating a missing or unreadable row as off
+    pub async fn load() -> Res<Self> {
+        let read = |key| async move {
+            Ok::<bool, Box<crate::error::Error>>(
+                SQL::select_setting_by_name(key).await?.as_deref() == Some("true")
+            )
+        };
+
+        Ok(Self {
+            show_location: read(SHOW_LOCATION_KEY).await?,
+            show_date: read(SHOW_DATE_KEY).await?,
+        })
+    }
+
+    pub async fn save(&self) -> Res<Self> {
+        SQL::insert_or_update_setting(SHOW_LOCATION_KEY, &self.show_location.to_string()).await?;
+        SQL::insert_or_update_setting(SHOW_DATE_KEY, &self.show_date.to_string()).await?;
+        Ok(*self)
     }
 }
 

@@ -407,12 +407,25 @@ pub fn process_packet(
         ),
 
         // Report the current timing settings to the control application
-        ArchivedControlToDisplay::RequestSettings => Task::done(
+        ArchivedControlToDisplay::RequestSettings => Task::done(Message::Batch(vec![
             Message::Send(DisplayToControl::SettingsInformation(
                 application.settings.period,
                 application.settings.blur_duration
-            ))
+            )),
+            Message::Send(DisplayToControl::OverlayInformation(
+                application.overlays.show_location,
+                application.overlays.show_date
+            )),
+        ])),
+
+        ArchivedControlToDisplay::SetOverlays(show_location, show_date) => Task::done(
+            Message::ApplyOverlays(crate::backend::database::settings::Overlays {
+                show_location: *show_location,
+                show_date: *show_date,
+            })
         ),
+
+        ArchivedControlToDisplay::Shuffle => Task::done(Message::Shuffle),
 
         // Apply new timing settings. Clamping, persistence and the echo back to
         // the control applications all happen in the ApplySettings handler.

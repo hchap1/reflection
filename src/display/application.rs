@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use iced::widget::{container, Shader};
-use crate::display::slideshow::{Slide, Slideshow, Texture};
+use crate::display::slideshow::{self, Slide, Slideshow, Texture};
 use iced::{
     Element,
     Length,
@@ -28,7 +28,7 @@ use crate::backend::database::database_backend::Database;
 use crate::backend::database::sql::Album;
 use crate::backend::database::sql::Photo;
 use crate::backend::database::sql::SQL;
-use crate::backend::database::settings::Settings;
+use crate::backend::database::settings::{Overlays, Settings};
 use crate::backend::directories::image::{PREVIEW_SIZE, ReflectionImage};
 use crate::backend::networking::network_message::DisplayToControl;
 use crate::backend::networking::network_message::{StorageUsage, SyncLogEntry, SyncPhase, SyncStatus};
@@ -82,6 +82,14 @@ pub enum Message {
     // Timing settings
     SettingsLoaded(Settings),
     ApplySettings(f32, f32),
+
+    // Overlay switches restored from the database, or changed by a control
+    // application
+    OverlaysLoaded(Overlays),
+    ApplyOverlays(Overlays),
+
+    // Shuffle the album's order and switch to a random photo now
+    Shuffle,
 
     // Advance the crossfade between the outgoing and incoming photo
     FadeTick,
@@ -148,6 +156,7 @@ struct Fade {
     duration: std::time::Duration,
     previous_handle: Texture,
     previous_background: Texture,
+    previous_photo: Option<Photo>,
 }
 
 /// How long to keep drawing frames after a crossfade has finished.
@@ -207,6 +216,7 @@ pub struct Application {
     // Photo cycling period and crossfade duration, persisted in the database
     // and editable from the control application.
     pub settings: Settings,
+    pub overlays: Overlays,
     fade: Option<Fade>,
 
     // Deadline until which frames keep being drawn after a crossfade ends.
@@ -261,6 +271,8 @@ pub struct Application {
     pub current_photo_idx: Option<usize>,
     current_handle: Option<Texture>,
     background_handle: Option<Texture>,
+    // The photo on screen, for the date and location overlays
+    current_photo: Option<Photo>,
     next_photo_idx: Option<usize>,
     next_handle: Option<ReflectionImage>,
 
@@ -297,6 +309,8 @@ impl Application {
             // full-size downloads at once, and the Pi gains little from more.
             download_permit: Arc::new(Semaphore::new(4)),
             settings: Settings::default(),
+            overlays: Overlays::default(),
+            current_photo: None,
             fade: None,
             last_switch: Instant::now(),
             cycle_generation: 0,
@@ -416,6 +430,11 @@ impl Application {
                         Ok(settings) => Message::SettingsLoaded(settings),
                         Err(e) => Message::Error(e)
                     }),
+                    Task::future(Overlays::load())
+                    .map(|res| match res {
+                        Ok(overlays) => Message::OverlaysLoaded(overlays),
+                        Err(e) => Message::Error(e)
+                    }),
                 ])
             },
 
@@ -526,6 +545,58 @@ impl Application {
                         ]),
                         Err(e) => Message::Error(e)
                     })
+            },
+
+            Message::OverlaysLoaded(overlays) => {
+                self.overlays = overlays;
+                Task::none()
+            },
+
+            // Shown from the next frame; saved, then echoed to every control
+            // application so their switches agree.
+            Message::ApplyOverlays(overlays) => {
+                self.overlays = overlays;
+                Task::future(async move { overlays.save().await })
+                    .map(|res| match res {
+                        Ok(saved) => Message::Send(DisplayToControl::OverlayInformation(
+                            saved.show_location,
+                            saved.show_date
+                        )),
+                        Err(e) => Message::Error(e)
+                    })
+            },
+
+            // Reorder the album at random and switch straight to the first
+            // photo of the new order. Anything decoded ahead for the old order
+            // is discarded, exactly as when the album changes.
+            Message::Shuffle => {
+                let Ok(mut photos) = self.photos_in_album.lock() else {
+                    return Task::done(Message::Error(Error::MutexLockFailed));
+                };
+                if photos.len() < 2 {
+                    return Task::none();
+                }
+
+                fastrand::shuffle(&mut photos);
+
+                // Never "switch" to the photo already on screen
+                if let Some(on_screen) = &self.current_photo {
+                    if photos[0].id == on_screen.id {
+                        let last = photos.len() - 1;
+                        photos.swap(0, last);
+                    }
+                }
+                drop(photos);
+
+                self.switch_generation += 1;
+                self.switch_in_flight = false;
+                self.preload_in_flight = false;
+                self.next_handle = None;
+                self.next_gpu = None;
+                self.switch_gpu = None;
+                self.next_photo_idx = Some(0);
+
+                Task::done(Message::LoadNextImage)
             },
 
             // Drive the crossfade; drop it once it has run its course so the
@@ -863,6 +934,7 @@ impl Application {
                         self.next_photo_idx = None;
                         self.current_handle = None;
                         self.background_handle = None;
+                        self.current_photo = None;
                         self.fade = None;
                     } else {
                         // Keep showing the previous image (if any) until the new
@@ -1133,18 +1205,16 @@ impl Application {
                 //
                 // Scoped so the lock is released before the rest of this handler
                 // touches `self` again.
-                let message = {
-                    let current_photos_vec = match self.photos_in_album.lock() {
-                        Ok(current_photos_vec) => current_photos_vec,
-                        _ => return Task::done(Message::Error(Error::MutexLockFailed))
-                    };
+                let shown_photo = match self.photos_in_album.lock() {
+                    Ok(current_photos_vec) => current_photos_vec.get(current_idx).cloned(),
+                    _ => return Task::done(Message::Error(Error::MutexLockFailed))
+                };
 
-                    match current_photos_vec.get(current_idx) {
-                        Some(photo) => Message::Send(
-                            DisplayToControl::ActivePhoto(photo.clone(), preview)
-                        ),
-                        None => Message::None
-                    }
+                let message = match &shown_photo {
+                    Some(photo) => Message::Send(
+                        DisplayToControl::ActivePhoto(photo.clone(), preview)
+                    ),
+                    None => Message::None
                 };
 
                 // Use the texture already uploaded when this switch showed the
@@ -1163,10 +1233,12 @@ impl Application {
                         started: Instant::now(),
                         duration: self.settings.blur_duration(),
                         previous_handle,
-                        previous_background
+                        previous_background,
+                        previous_photo: self.current_photo.take()
                     }),
                     _ => None
                 };
+                self.current_photo = shown_photo;
 
                 let fading = self.fade.is_some();
 
@@ -1439,12 +1511,24 @@ impl Application {
     pub fn view(&self) -> Element<'_, Message> {
         match (&self.current_handle, &self.background_handle) {
             (Some(handle), Some(background)) => {
-                let current = Slide { photo: handle.clone(), backdrop: background.clone() };
+                let location = |photo: &Option<Photo>| photo.as_ref().and_then(|photo| {
+                    Some((photo.latitude? as f32, photo.longitude? as f32))
+                });
+                let date = |photo: &Option<Photo>| photo
+                    .as_ref()
+                    .map(|photo| slideshow::format_date(photo.created_date_time));
+
+                let current = Slide {
+                    photo: handle.clone(),
+                    backdrop: background.clone(),
+                    location: location(&self.current_photo),
+                };
 
                 let previous = self.fade.as_ref().map(|fade| (
                     Slide {
                         photo: fade.previous_handle.clone(),
                         backdrop: fade.previous_background.clone(),
+                        location: location(&fade.previous_photo),
                     },
                     fade.progress(),
                 ));
@@ -1457,7 +1541,30 @@ impl Application {
                     .cloned()
                     .collect();
 
-                Shader::new(Slideshow { current, previous, preload })
+                let photo = Shader::new(Slideshow {
+                    current,
+                    previous,
+                    preload,
+                    show_map: self.overlays.show_location,
+                    show_date: self.overlays.show_date,
+                })
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                if !self.overlays.show_date {
+                    return photo.into();
+                }
+
+                // The date's plate is drawn by the shader; its text is laid
+                // over it here, in the same fixed rectangle.
+                let date_text = slideshow::date_plate(
+                    date(&self.current_photo),
+                    self.fade.as_ref().and_then(|fade| {
+                        Some((date(&fade.previous_photo)?, fade.progress()))
+                    }),
+                );
+
+                iced::widget::stack![photo, date_text]
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
