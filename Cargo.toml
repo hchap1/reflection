@@ -4,24 +4,35 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-hyper = { version = "*", features = ["full"] }
-tokio = { version = "*", features = ["full"] }
-http-body-util = "*"
-hyper-util = { version = "*", features = ["full"] }
-async-channel = "2.5.0"
-rand = "0.9.2"
-open = "5.3.3"
-base64 = "0.22.1"
-sha2 = "0.10.9"
-reqwest = { version ="0.13.1", features = ["form", "stream"] }
-serde_json = "1.0.149"
-serde = { version = "1.0.228", features = ["derive"] }
-rusqlite-async = "0.1.1"
+onedrive-albums = "0.1.7"
+thiserror = "2.0.18"
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "macros"]}
 directories = "6.0.0"
-chrono = "0.4.43"
-futures-util = "0.3.31"
-iced = { version = "0.14.0", features = ["tokio", "image", "advanced"] }
-image = "*"
-rkyv = "*"
-pin-project = "1.1.10"
-udp_discovery = "0.1.0"
+tokio = { version = "1.52.3", features = ["net"] }
+rkyv = "0.8.16"
+image = "0.25.10"
+lan_tcp = "0.1.4"
+iced = { version = "0.14.0", features = ["tokio", "image"] }
+tokio-stream = "0.1.18"
+bytes = "1.11.1"
+futures-util = "0.3.32"
+reqwest = "0.13.4"
+
+# Use the local checkout of onedrive-albums until the fix is published.
+#
+# 0.1.7 requires `takenDateTime` on a photo, but OneDrive omits it for images
+# with no capture time of their own. Because that fails the whole page's
+# deserialisation rather than a single item, one such file made an entire
+# 659-photo album fetch nothing at all.
+#
+# The relative path resolves on both the development machine and the Pi, as the
+# two checkouts sit side by side in ~/dev on each.
+# Likewise for lan_tcp. 0.1.4's server task gives up if the host has no
+# non-loopback IPv4 address yet, which after a power cut it does not — the
+# desktop session, and so this application, starts before wifi associates. The
+# caller is told the server started successfully and the listening socket is
+# then closed behind its back, leaving the frame running with no networking at
+# all until someone restarts it by hand.
+[patch.crates-io]
+onedrive-albums = { path = "../onedrive-albums" }
+lan_tcp = { path = "../lan_tcp" }
