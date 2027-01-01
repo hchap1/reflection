@@ -1,0 +1,64 @@
+//! Connect to the display application and print the state it reports: users,
+//! albums, per-album progress, sync status and disk usage.
+//!
+//! A diagnostic for checking the display without the control application's
+//! window: `cargo run --release --example probe`.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use lan_tcp::networking::node::{Destination, SendPacket};
+use reflection::backend::networking::network_message::{
+    ArchivedDisplayToControl, ControlToDisplay, DisplayToControl,
+};
+use reflection::control::discovery::connect_to_display;
+
+#[tokio::main]
+async fn main() {
+    let mut node = match connect_to_display().await {
+        Ok(node) => node,
+        Err(error) => {
+            eprintln!("Could not connect to the display: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let sender = node.clone_sender();
+    let mut receiver = node.take_receiver().expect("receiver already taken");
+
+    for request in [
+        ControlToDisplay::RequestUsers,
+        ControlToDisplay::RequestAlbums,
+        ControlToDisplay::RequestSyncStatus,
+    ] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&request).expect("serialise");
+        sender
+            .send(SendPacket { data: Bytes::from_owner(bytes), destination: Destination::All })
+            .await
+            .expect("send");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while let Ok(Some(packet)) = tokio::time::timeout_at(deadline, receiver.recv()).await {
+        let Ok(message) = rkyv::access::<rkyv::Archived<DisplayToControl>, rkyv::rancor::Error>(&packet.data) else {
+            println!("(unreadable packet of {} bytes)", packet.data.len());
+            continue;
+        };
+
+        match message {
+            ArchivedDisplayToControl::UserInformation(user) => println!(
+                "user {:?} needs_sign_in={}", user.name, user.needs_sign_in
+            ),
+            ArchivedDisplayToControl::AlbumInformation(album) => println!(
+                "album {:?} num_items={:?}", album.name.as_str(), album.num_items
+            ),
+            ArchivedDisplayToControl::AlbumProgress(_, album_id, downloaded, listed) => println!(
+                "progress {} {downloaded}/{listed}", album_id.as_str()
+            ),
+            ArchivedDisplayToControl::SyncStatus(status) => println!("sync {status:?}"),
+            ArchivedDisplayToControl::StorageUsage(usage) => println!("storage {usage:?}"),
+            ArchivedDisplayToControl::SyncLog(_) => {},
+            _ => {},
+        }
+    }
+}

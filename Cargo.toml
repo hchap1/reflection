@@ -21,6 +21,9 @@ reqwest = "0.13.4"
 fs4 = "1.1.1"
 
 
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
+
 # Patched copies of dependencies, until the fixes are released upstream.
 #
 # onedrive-albums 0.1.8, until the fixes are released upstream:
