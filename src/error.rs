@@ -43,6 +43,9 @@ pub enum Error {
     #[error("Node does not exist, cannot perform networking operation")]
     MissingNode,
 
+    #[error("The server task stopped running")]
+    ServerStopped,
+
     #[error("The photo doesn't have a corresponding thumbnail file")]
     NoThumbnail,
 

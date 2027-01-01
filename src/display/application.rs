@@ -17,6 +17,7 @@ use lan_tcp::networking::node::Destination;
 use lan_tcp::networking::node::Node;
 use lan_tcp::networking::node::RecvPacket;
 use lan_tcp::networking::node::SendPacket;
+use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
 use rkyv::to_bytes;
@@ -48,8 +49,17 @@ pub enum Message {
     // Initialise database and networking
     Initialise,
     DatabaseReady,
+    RestoreActiveAlbum,
+    RunAuthentication,
     AuthenticationReady,
+    AuthenticationFailed(Error),
+    StartServer,
+    ServerStartFailed(Error),
     NodeCreated(Arc<Node>),
+
+    // The server task stopped of its own accord — see the handler for why this
+    // is not the same thing as the process losing networking.
+    ServerDied,
 
     // Incoming TCP packet (recv packet)
     RecvPacket(RecvPacket),
@@ -133,6 +143,22 @@ struct Fade {
 /// left looking at is a correct one.
 const SETTLE_DURATION: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long to wait before the first retry of a failed server start, and the
+/// ceiling the backoff climbs to. Retries continue indefinitely — a photo frame
+/// left running should heal itself whenever the network eventually appears,
+/// without anyone needing to intervene.
+const SERVER_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const SERVER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long to wait before retrying authentication, and the ceiling its backoff
+/// climbs to.
+///
+/// Authentication needs the internet, which after a power cut is routinely not
+/// available yet when the desktop session — and with it this application —
+/// starts. It must therefore be able to fail without that being terminal.
+const AUTH_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(2);
+const AUTH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Fade {
     /// 0.0 at the start of the fade, 1.0 once it has finished.
     fn progress(&self) -> f32 {
@@ -161,6 +187,12 @@ pub struct Application {
     // Deadline until which frames keep being drawn after a crossfade ends.
     // See `SETTLE_DURATION`.
     settling_until: Option<Instant>,
+
+    // Current backoff between attempts to start the server
+    server_retry_delay: std::time::Duration,
+
+    // Current backoff between attempts to authenticate
+    auth_retry_delay: std::time::Duration,
 
     // Cycle timing. `cycle_generation` and `first_delay` together identify the
     // current cycling timer; changing either rebuilds the subscription. They are
@@ -217,7 +249,9 @@ impl Application {
             switch_in_flight: false,
             switch_generation: 0,
             preload_in_flight: false,
-            settling_until: None
+            settling_until: None,
+            server_retry_delay: SERVER_RETRY_MIN,
+            auth_retry_delay: AUTH_RETRY_MIN
         }
     }
     
@@ -235,25 +269,75 @@ impl Application {
                         Ok(()) => Message::DatabaseReady,
                         Err(e) => Message::Error(e)
                     }),
-                    Task::future(Node::spawn_server(IDENTIFIER, PORT, 100))
-                    .map(|res| match res {
-                        Ok(node) => Message::NodeCreated(Arc::new(node)),
-                        Err(e) => Message::Error(e.into())
-                    }),
+                    Task::done(Message::StartServer),
                 ])
                 // Photo cycling is driven by `subscription` rather than a stream
                 // started here, so that changing the period from the control
                 // application re-times the cycle immediately.
             },
 
-            // Database is ready — run authentication before anything else
+            // Try to bring up the TCP/UDP server that control applications talk to
+            Message::StartServer => {
+                Task::future(Node::spawn_server(IDENTIFIER, PORT, 100))
+                .map(|res| match res {
+                    Ok(node) => Message::NodeCreated(Arc::new(node)),
+                    Err(e) => Message::ServerStartFailed(e.into())
+                })
+            },
+
+            // The server could not be started — try again shortly.
+            //
+            // This matters most at boot: the display autostarts the moment the
+            // desktop session begins, which on a Raspberry Pi is routinely
+            // before wifi has associated. Without a retry the bind fails once
+            // and the photo frame runs indefinitely with no networking, showing
+            // photos perfectly while being invisible to every control
+            // application until someone restarts it by hand.
+            Message::ServerStartFailed(error) => {
+                let delay = self.server_retry_delay;
+
+                eprintln!(
+                    "Could not start server ({error:?}); retrying in {}s",
+                    delay.as_secs()
+                );
+
+                // Back off so a persistent failure does not spin, but stay
+                // responsive enough to recover promptly once the network is up.
+                self.server_retry_delay = (delay * 2).min(SERVER_RETRY_MAX);
+
+                Task::future(async move { tokio::time::sleep(delay).await })
+                    .map(|_| Message::StartServer)
+            },
+
+            // The server stopped running. Crucially this is not rare, nor is it
+            // reported by `spawn_server`, which returns `Ok` as soon as the
+            // listening socket is bound: the task it spawns then looks for a
+            // non-loopback IPv4 address of its own, and gives up immediately if
+            // there is not one yet. On a Raspberry Pi that starts this
+            // application the moment its desktop session begins, wifi has
+            // routinely not associated by then — so the listener is bound,
+            // "TCP Server established correctly" is printed, and the socket is
+            // silently closed a moment later. The frame then runs indefinitely
+            // showing photos while being invisible to every control
+            // application, which is precisely what a power cut used to produce.
+            //
+            // Drop the dead node and start over on the same backoff as an
+            // outright failure to bind.
+            Message::ServerDied => {
+                eprintln!("Server stopped; restarting it.");
+                self.node = None;
+                Task::done(Message::ServerStartFailed(Error::ServerStopped))
+            },
+
+            // Database is ready — everything that needs only local state can now
+            // proceed. Note that restoring the album is deliberately *not*
+            // sequenced behind authentication: the photos of the previously
+            // active album are already on disk, so the frame must resume showing
+            // them whether or not the internet happens to be reachable.
             Message::DatabaseReady => {
                 Task::batch(vec![
-                    Task::future(Authentication::create_initial())
-                    .map(|res| match res {
-                        Ok(()) => Message::AuthenticationReady,
-                        Err(e) => Message::Error(e)
-                    }),
+                    Task::done(Message::RestoreActiveAlbum),
+                    Task::done(Message::RunAuthentication),
                     // Restore the persisted timing settings now the tables exist
                     Task::future(Settings::load())
                     .map(|res| match res {
@@ -261,6 +345,70 @@ impl Application {
                         Err(e) => Message::Error(e)
                     }),
                 ])
+            },
+
+            // Check to see if the database has a stored active album to resume.
+            // This is a length prefixed setting of the form abcd:DATA, where the
+            // first four characters give the length of the album_id and the
+            // remainder is the user_id.
+            Message::RestoreActiveAlbum => {
+                Task::future(SQL::select_setting_by_name("active_album"))
+                .map(|res| match res {
+                    Ok(value) => match value {
+                        Some(hybrid_id) => {
+                            let mut chars = hybrid_id
+                                .chars();
+
+                            let size = match chars
+                                .by_ref()
+                                .take(4)
+                                .collect::<String>()
+                                .parse::<usize>() {
+                                Ok(size) => size,
+                                Err(_) => return Message::Error(Error::InvalidAlbum)
+                            };
+
+                            let album_id = chars
+                                .by_ref()
+                                .take(size)
+                                .collect::<String>();
+
+                            let user_id = chars
+                                .collect::<String>();
+
+                            Message::AlbumChangeByID(album_id, user_id)
+                        },
+                        None => Message::None
+                    }
+                    Err(e) => Message::Error(e)
+                })
+            },
+
+            // Obtain a usable access token
+            Message::RunAuthentication => {
+                Task::future(Authentication::create_initial())
+                .map(|res| match res {
+                    Ok(()) => Message::AuthenticationReady,
+                    Err(e) => Message::AuthenticationFailed(e)
+                })
+            },
+
+            // Authentication failed — almost always because there is no internet
+            // yet. Retry indefinitely with a backoff rather than treating it as
+            // fatal, so the frame starts syncing on its own once the network
+            // appears instead of needing a manual restart.
+            Message::AuthenticationFailed(error) => {
+                let delay = self.auth_retry_delay;
+
+                eprintln!(
+                    "Authentication failed ({error:?}); retrying in {}s",
+                    delay.as_secs()
+                );
+
+                self.auth_retry_delay = (delay * 2).min(AUTH_RETRY_MAX);
+
+                Task::future(async move { tokio::time::sleep(delay).await })
+                    .map(|_| Message::RunAuthentication)
             },
 
             // Timing settings restored from (or written to) the database
@@ -315,44 +463,14 @@ impl Application {
                 Task::none()
             },
 
-            // Authentication is ready — start remaining DB-dependent tasks
+            // Authentication is ready — start the tasks that need the network
             Message::AuthenticationReady => {
-                Task::batch(vec![
-                    // Check to see if database has a stored active album to resume
-                    // This is a length prefixed setting format abcd:DATA where the first abcd
-                    // characters belong to the album_id, and the rest are user_id
-                    Task::future(SQL::select_setting_by_name("active_album"))
-                    .map(|res| match res {
-                        Ok(value) => match value {
-                            Some(hybrid_id) => {
-                                let mut chars = hybrid_id
-                                    .chars();
+                // A working token means the internet is reachable, so the next
+                // failure deserves a prompt retry rather than the long delay
+                // this attempt may have climbed to.
+                self.auth_retry_delay = AUTH_RETRY_MIN;
 
-                                let size = match chars
-                                    .by_ref()
-                                    .take(4)
-                                    .collect::<String>()
-                                    .parse::<usize>() {
-                                    Ok(size) => size,
-                                    Err(_) => return Message::Error(Error::InvalidAlbum)
-                                };
-
-                                let album_id = chars
-                                    .by_ref()
-                                    .take(size)
-                                    .collect::<String>();
-
-                                let user_id = chars
-                                    .collect::<String>();
-
-                                Message::AlbumChangeByID(album_id, user_id)
-                            },
-                            None => Message::None
-                        }
-                        Err(e) => Message::Error(e)
-                    }),
-                    Task::done(Message::SynchronisePhotos)
-                ])
+                Task::done(Message::SynchronisePhotos)
             },
 
             // Update the database photo records to match that of the current albums
@@ -393,8 +511,17 @@ impl Application {
                 // This fails if something else has a weak reference
                 let task = if let Some(node) = Arc::get_mut(&mut node) {
                     match node.take_receiver() {
-                        Some(receiver) => Task::stream(ReceiverStream::new(receiver))
-                            .map(Message::RecvPacket),
+                        // The server task owns the sending half of this channel,
+                        // so the stream ending is exactly the signal that the
+                        // server has stopped. Appending a sentinel turns that
+                        // into a message we can act on — see `ServerDied`.
+                        Some(receiver) => Task::stream(
+                            ReceiverStream::new(receiver)
+                                .map(Message::RecvPacket)
+                                .chain(futures_util::stream::once(
+                                    async { Message::ServerDied }
+                                ))
+                        ),
                         None => Task::done(Message::Error(Error::TcpReceiverMissing))
                     }
                 } else {
@@ -530,32 +657,44 @@ impl Application {
                 Task::perform(
                     async move {
 
-                        let original_idx = idx;
-                        let mut idx = idx;
                         let mut messages = Vec::new();
+
+                        // Walk forward from the chosen photo, wrapping, until one
+                        // loads or every photo has been tried exactly once.
+                        //
+                        // The bound matters: an album whose photos have not been
+                        // downloaded yet has nothing loadable at all, and an
+                        // earlier unbounded version of this scan spun on a stale
+                        // snapshot forever — pinning a core, never drawing
+                        // anything, and never releasing `switch_in_flight`, so
+                        // the frame stayed blank permanently.
+                        //
+                        // Load failures are not reported individually here. While
+                        // an album is still downloading, most photos are expected
+                        // to be missing, and one message per photo per cycle would
+                        // bury the log. Failing to find any is reported once below.
+                        let count = current_photos_vec.len();
 
                         let current = match next {
                             Some(next) => Some((next, idx)),
-                            None => loop {
+                            None => {
+                                let mut found = None;
 
-                                // Retrieve the current photo
-                                let current_photo = match current_photos_vec.get(idx) {
-                                    Some(current_photo) => current_photo,
-                                    None => { idx = 0; continue }
-                                };
+                                for offset in 0..count {
+                                    let candidate = (idx + offset) % count;
 
-                                // See if the image for the current photo can be loaded
-                                match ReflectionImage::load(current_photo.clone()).await {
-                                    Ok(image) => break Some((image, idx)),
-                                    Err(e) => messages.push(Message::Error(e))
+                                    let photo = match current_photos_vec.get(candidate) {
+                                        Some(photo) => photo.clone(),
+                                        None => continue
+                                    };
+
+                                    if let Ok(image) = ReflectionImage::load(photo).await {
+                                        found = Some((image, candidate));
+                                        break;
+                                    }
                                 }
 
-                                idx += 1;
-
-                                // If we have checked every idx
-                                if idx == original_idx {
-                                    break None
-                                }
+                                found
                             }
                         };
 
@@ -651,14 +790,14 @@ impl Application {
                                 None => continue
                             };
 
-                            match ReflectionImage::load(photo).await {
-                                Ok(image) => {
-                                    messages.push(Message::NextImageLoaded(
-                                        generation, idx, image
-                                    ));
-                                    return messages;
-                                }
-                                Err(e) => messages.push(Message::Error(e))
+                            // Quiet on failure for the same reason as the scan in
+                            // LoadNextImage: missing files are the normal case
+                            // while an album is still downloading.
+                            if let Ok(image) = ReflectionImage::load(photo).await {
+                                messages.push(Message::NextImageLoaded(
+                                    generation, idx, image
+                                ));
+                                return messages;
                             }
                         }
 
@@ -868,9 +1007,18 @@ impl Application {
             }
 
             // Process an incoming tcp packet
-            Message::RecvPacket(recv_packet) => match process_packet(self, recv_packet) {
-                Ok(task) => task,
-                Err(e) => Task::done(Message::Error(e))
+            Message::RecvPacket(recv_packet) => {
+                // A packet arriving proves the server is genuinely carrying
+                // traffic, which binding the socket does not. Resetting the
+                // backoff here rather than on `NodeCreated` means a server that
+                // dies the instant it starts keeps backing off, instead of
+                // retrying once a second forever while the network is down.
+                self.server_retry_delay = SERVER_RETRY_MIN;
+
+                match process_packet(self, recv_packet) {
+                    Ok(task) => task,
+                    Err(e) => Task::done(Message::Error(e))
+                }
             },
 
             // Produce each message individually

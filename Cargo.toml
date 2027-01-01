@@ -17,3 +17,22 @@ tokio-stream = "0.1.18"
 bytes = "1.11.1"
 futures-util = "0.3.32"
 reqwest = "0.13.4"
+
+# Use the local checkout of onedrive-albums until the fix is published.
+#
+# 0.1.7 requires `takenDateTime` on a photo, but OneDrive omits it for images
+# with no capture time of their own. Because that fails the whole page's
+# deserialisation rather than a single item, one such file made an entire
+# 659-photo album fetch nothing at all.
+#
+# The relative path resolves on both the development machine and the Pi, as the
+# two checkouts sit side by side in ~/dev on each.
+# Likewise for lan_tcp. 0.1.4's server task gives up if the host has no
+# non-loopback IPv4 address yet, which after a power cut it does not — the
+# desktop session, and so this application, starts before wifi associates. The
+# caller is told the server started successfully and the listening socket is
+# then closed behind its back, leaving the frame running with no networking at
+# all until someone restarts it by hand.
+[patch.crates-io]
+onedrive-albums = { path = "../onedrive-albums" }
+lan_tcp = { path = "../lan_tcp" }
