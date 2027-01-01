@@ -1063,7 +1063,7 @@ impl Application {
             ))
             .push(overlay_switch(
                 "Date",
-                "The date each photo was taken, DD/MM/YYYY, in the bottom left.",
+                "The date each photo was taken, like 12th Nov 2024, in the bottom left.",
                 self.appearance.show_date,
                 Message::ToggleDate,
             ))

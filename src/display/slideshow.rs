@@ -36,9 +36,11 @@ use crate::backend::directories::image::ReflectionImage;
 /// to their content, so nothing moves from one photo to the next.
 pub const OVERLAY_MARGIN: f32 = 28.0;
 pub const OVERLAY_RADIUS: f32 = 12.0;
-pub const MAP_SIZE: Size = Size::new(260.0, 112.0);
+pub const MAP_SIZE: Size = Size::new(320.0, 136.0);
 pub const MAP_PADDING: f32 = 8.0;
-pub const DATE_SIZE: Size = Size::new(168.0, 48.0);
+pub const DATE_SIZE: Size = Size::new(200.0, 48.0);
+/// Space between the date plate's left edge and its text
+pub const DATE_PADDING: f32 = 18.0;
 
 /// The latitudes the world map spans (Antarctica is left out), matching
 /// `assets/make-world-map.py`.
@@ -496,8 +498,8 @@ impl shader::Primitive for Frame {
 }
 
 /// The date text, laid out over the plate the shader draws: the same fixed
-/// rectangle (see [`date_rect`]), with the text centred in a monospaced font so
-/// every date has the same width and nothing shifts between photos.
+/// rectangle (see [`date_rect`]), with the text left-aligned at a fixed inset
+/// so it starts in the same place whatever the date's length.
 ///
 /// During a crossfade the outgoing date fades out as the incoming one fades
 /// in, in step with the photos. A date shared by both is simply shown.
@@ -506,18 +508,18 @@ pub fn date_plate<'a, Message: 'a>(
     previous: Option<(String, f32)>,
 ) -> iced::Element<'a, Message> {
     use iced::widget::{container, stack, text};
-    use iced::{Color, Font, Length};
+    use iced::{Color, Length};
 
     let label = |date: String, alpha: f32| {
         container(
             text(date)
                 .size(22)
-                .font(Font::MONOSPACE)
                 .color(Color { a: alpha, ..Color::WHITE }),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .center_x(Length::Fill)
+        .padding([0.0, DATE_PADDING])
+        .align_left(Length::Fill)
         .center_y(Length::Fill)
     };
 
@@ -550,7 +552,7 @@ pub fn date_plate<'a, Message: 'a>(
     .into()
 }
 
-/// A photo's capture time (Unix seconds) as DD/MM/YYYY.
+/// A photo's capture time (Unix seconds) as a date like "12th Nov 2024".
 ///
 /// The time is read as UTC. Cameras record local time without a zone and
 /// OneDrive reports it unchanged, so the UTC calendar date is the date on the
@@ -567,7 +569,19 @@ pub fn format_date(unix_seconds: i64) -> String {
     let day = day_of_year - (153 * month_index + 2) / 5 + 1;
     let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!("{day:02}/{month:02}/{year:04}")
+
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let suffix = match (day % 10, day % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{day}{suffix} {} {year}", MONTHS[(month - 1) as usize])
 }
 
 #[cfg(test)]
@@ -576,11 +590,15 @@ mod tests {
 
     #[test]
     fn formats_dates() {
-        assert_eq!(format_date(0), "01/01/1970");
-        assert_eq!(format_date(1_412_321_205), "03/10/2014"); // 2014-10-03 07:26:45
-        assert_eq!(format_date(951_782_400), "29/02/2000");
-        assert_eq!(format_date(1_798_761_599), "31/12/2026"); // 23:59:59
-        assert_eq!(format_date(-86_400), "31/12/1969");
+        assert_eq!(format_date(0), "1st Jan 1970");
+        assert_eq!(format_date(1_412_321_205), "3rd Oct 2014"); // 2014-10-03 07:26:45
+        assert_eq!(format_date(951_782_400), "29th Feb 2000");
+        assert_eq!(format_date(1_798_761_599), "31st Dec 2026"); // 23:59:59
+        assert_eq!(format_date(-86_400), "31st Dec 1969");
+        assert_eq!(format_date(1_731_369_600), "12th Nov 2024");
+        assert_eq!(format_date(1_731_283_200), "11th Nov 2024");
+        assert_eq!(format_date(1_732_233_600), "22nd Nov 2024");
+        assert_eq!(format_date(1_731_801_600), "17th Nov 2024");
     }
 }
 
