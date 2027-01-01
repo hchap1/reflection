@@ -216,4 +216,10 @@ pub enum DisplayToControl {
 
     // A line of sync activity, broadcast as it happens
     SyncLog(SyncLogEntry),
+
+    // How much of an album the display holds: USER_ID, ALBUM_ID, photos
+    // downloaded, photos listed. The display's own count, so it is right
+    // whatever this control application has or has not been sent. Sent after
+    // each sync, as each download lands, and in answer to RequestAlbums.
+    AlbumProgress(String, String, u32, u32),
 }

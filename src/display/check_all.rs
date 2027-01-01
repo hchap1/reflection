@@ -38,6 +38,12 @@ pub enum SyncEvent {
     // A photo's files finished downloading
     Downloaded(Photo),
 
+    // An album's stored details changed (its item count after listing)
+    AlbumInfo(Album),
+
+    // For every album: (user_id, album_id, photos downloaded, photos listed)
+    AlbumCounts(Vec<(String, String, u32, u32)>),
+
     // Always the last event: photos new to the display, problems logged
     Finished { new_photos: u32, errors: u32 },
 }
@@ -144,6 +150,16 @@ async fn sync(download_permit: Arc<Semaphore>, mut reporter: Reporter) {
         match list_album(album).await {
             Ok((total, new, skipped)) => {
                 new_photos += new;
+
+                // Keep the album's item count current; it was only ever the
+                // count at the moment the album was added.
+                let updated = Album { num_items: Some(total as i64), ..album.clone() };
+                if updated.num_items != album.num_items
+                    && SQL::insert_or_update_album(updated.clone()).await.is_ok()
+                {
+                    reporter.send(SyncEvent::AlbumInfo(updated));
+                }
+
                 reporter.log(format!("Album \"{}\": {total} photos, {new} new", album.name));
                 if !skipped.is_empty() {
                     reporter.log(format!(
@@ -166,7 +182,10 @@ async fn sync(download_permit: Arc<Semaphore>, mut reporter: Reporter) {
 
     // 3. Download every photo whose files are missing
     let missing = match photos_missing_files().await {
-        Ok(missing) => missing,
+        Ok((missing, counts)) => {
+            reporter.send(SyncEvent::AlbumCounts(counts));
+            missing
+        },
         Err(error) => {
             reporter.error(format!("Could not check downloaded files: {error}"));
             Vec::new()
@@ -257,10 +276,12 @@ async fn list_album(album: &Album) -> Res<(u32, u32, Vec<SkippedItem>)> {
     Ok((total, new, skipped))
 }
 
-/// Every photo in the database missing its image or its thumbnail
-async fn photos_missing_files() -> Res<Vec<Photo>> {
+/// Every photo in the database missing its image or its thumbnail, and for
+/// each album (user_id, album_id, photos downloaded, photos listed)
+async fn photos_missing_files() -> Res<(Vec<Photo>, Vec<(String, String, u32, u32)>)> {
     let storage = Storage::get_storage()?;
     let mut missing = Vec::new();
+    let mut counts: HashMap<(String, String), (u32, u32)> = HashMap::new();
 
     for photo in SQL::select_all_photos().await? {
         let (photo_path, thumbnail_path) = storage
@@ -270,12 +291,24 @@ async fn photos_missing_files() -> Res<Vec<Photo>> {
         let exists = tokio::fs::try_exists(photo_path).await?
             && tokio::fs::try_exists(thumbnail_path).await?;
 
-        if !exists {
+        let count = counts
+            .entry((photo.user_id.clone(), photo.album_id.clone()))
+            .or_insert((0, 0));
+        count.1 += 1;
+
+        if exists {
+            count.0 += 1;
+        } else {
             missing.push(photo);
         }
     }
 
-    Ok(missing)
+    let counts = counts
+        .into_iter()
+        .map(|((user_id, album_id), (downloaded, listed))| (user_id, album_id, downloaded, listed))
+        .collect();
+
+    Ok((missing, counts))
 }
 
 /// How many times a download refused for sending too many requests is tried

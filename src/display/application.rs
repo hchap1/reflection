@@ -235,6 +235,10 @@ pub struct Application {
     // they connect so the history is visible, not just what happens next.
     pub sync_log: std::collections::VecDeque<(Instant, bool, String)>,
 
+    // Per album (user_id, album_id): photos downloaded, photos listed.
+    // Counted by each sync and kept current as downloads land.
+    pub album_counts: std::collections::HashMap<(String, String), (u32, u32)>,
+
     // Cycle timing. `cycle_generation` and `first_delay` together identify the
     // current cycling timer; changing either rebuilds the subscription. They are
     // recomputed only when a photo changes or the period changes, so the
@@ -309,7 +313,8 @@ impl Application {
             sync_phase: SyncPhase::Idle,
             next_sync_at: None,
             last_sync: None,
-            sync_log: std::collections::VecDeque::new()
+            sync_log: std::collections::VecDeque::new(),
+            album_counts: std::collections::HashMap::new()
         }
     }
     
@@ -606,6 +611,28 @@ impl Application {
                 },
 
                 SyncEvent::Downloaded(photo) => Task::done(Message::DownloadComplete(photo)),
+
+                SyncEvent::AlbumInfo(album) => {
+                    if self.node.is_none() {
+                        return Task::none();
+                    }
+                    Task::done(Message::Send(DisplayToControl::AlbumInformation(album)))
+                },
+
+                SyncEvent::AlbumCounts(counts) => {
+                    let mut messages = Vec::new();
+                    self.album_counts.clear();
+                    for (user_id, album_id, downloaded, listed) in counts {
+                        self.album_counts.insert((user_id.clone(), album_id.clone()), (downloaded, listed));
+                        messages.push(Message::Send(DisplayToControl::AlbumProgress(
+                            user_id, album_id, downloaded, listed
+                        )));
+                    }
+                    if self.node.is_none() {
+                        return Task::none();
+                    }
+                    Task::done(Message::Batch(messages))
+                },
 
                 SyncEvent::Finished { new_photos, errors } => {
                     self.sync_in_flight = false;
@@ -1216,6 +1243,14 @@ impl Application {
                     photos_vec.push(photo.clone())
                 }
 
+                // One more photo of its album is on disk
+                let progress = self.album_counts
+                    .get_mut(&(photo.user_id.clone(), photo.album_id.clone()))
+                    .map(|(downloaded, listed)| {
+                        *downloaded = (*downloaded + 1).min(*listed);
+                        (*downloaded, *listed)
+                    });
+
                 if self.node.is_none() {
                     return if self.current_handle.is_none() {
                         Task::done(Message::LoadNextImage)
@@ -1227,10 +1262,16 @@ impl Application {
                 // Push the newly available photo to the control applications so
                 // an album appears to fill in as it downloads, rather than only
                 // when the whole synchronisation finishes.
-                let announce = Task::batch(vec![
+                let mut announcements = vec![
                     Task::done(Message::Send(DisplayToControl::ReturnPhoto(photo.clone()))),
-                    Task::done(Message::SendThumbnail(photo))
-                ]);
+                ];
+                if let Some((downloaded, listed)) = progress {
+                    announcements.push(Task::done(Message::Send(DisplayToControl::AlbumProgress(
+                        photo.user_id.clone(), photo.album_id.clone(), downloaded, listed
+                    ))));
+                }
+                announcements.push(Task::done(Message::SendThumbnail(photo)));
+                let announce = Task::batch(announcements);
 
                 if self.current_handle.is_none() {
                     Task::batch(vec![announce, Task::done(Message::LoadNextImage)])

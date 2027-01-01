@@ -207,19 +207,33 @@ pub fn process_packet(
             }
         ),
 
-        ArchivedControlToDisplay::RequestAlbums => Task::perform(
-            SQL::select_all_albums(),
-            |res| match res {
-                Ok(albums) => Message::Batch(
-                    albums.into_iter()
-                        .map(|album| Message::Send(
-                            DisplayToControl::AlbumInformation(album)
-                        ))
-                        .collect()
-                ),
-                Err(e) => Message::Error(e)
-            }
-        ),
+        ArchivedControlToDisplay::RequestAlbums => {
+            let progress: Vec<Message> = application.album_counts
+                .iter()
+                .map(|((user_id, album_id), (downloaded, listed))| Message::Send(
+                    DisplayToControl::AlbumProgress(
+                        user_id.clone(), album_id.clone(), *downloaded, *listed
+                    )
+                ))
+                .collect();
+
+            Task::perform(
+                SQL::select_all_albums(),
+                move |res| match res {
+                    // Albums first, so each progress report has an album to
+                    // belong to when it arrives
+                    Ok(albums) => Message::Batch(
+                        albums.into_iter()
+                            .map(|album| Message::Send(
+                                DisplayToControl::AlbumInformation(album)
+                            ))
+                            .chain(progress.clone())
+                            .collect()
+                    ),
+                    Err(e) => Message::Error(e)
+                }
+            )
+        },
 
         ArchivedControlToDisplay::RequestAlbumCover(album) => Task::perform(
             load_thumbnail_by_id(own_album(album)),

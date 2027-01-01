@@ -184,6 +184,10 @@ pub struct Application {
     pub sync_status: Option<(Instant, SyncStatus)>,
     pub sync_log: VecDeque<(Instant, bool, String)>,
     pub show_activity: bool,
+
+    // Per album (user_id, album_id), as counted by the display: photos
+    // downloaded, photos listed
+    pub album_counts: HashMap<(String, String), (u32, u32)>,
 }
 
 /// How the control application is currently faring against the display.
@@ -231,6 +235,7 @@ impl Default for Application {
             sync_status: None,
             sync_log: VecDeque::new(),
             show_activity: false,
+            album_counts: HashMap::new(),
         }
     }
 }
@@ -1091,9 +1096,13 @@ impl Application {
                         .size(14),
                 )
                 .push(
-                    text(match album.num_items {
-                        Some(count) => format!("{count} items"),
-                        None => "— items".to_string(),
+                    text(match (self.album_counts.get(&key), album.num_items) {
+                        (Some((downloaded, listed)), _) if downloaded < listed => {
+                            format!("{downloaded} of {listed} downloaded")
+                        }
+                        (Some((_, listed)), _) => format!("{listed} photos"),
+                        (None, Some(count)) => format!("{count} items"),
+                        (None, None) => "— items".to_string(),
                     })
                     .color(if is_active { mocha::BASE } else { mocha::SURFACE1 })
                     .size(11),
@@ -1137,6 +1146,13 @@ impl Application {
     /// album and unprompted as downloads finish on the display — so this ratio
     /// climbs on its own and doubles as a download progress readout.
     fn album_progress(&self, key: &(String, String)) -> (usize, Option<i64>) {
+        // The display's own count, when it has sent one, is authoritative:
+        // the thumbnails held here depend on what this application happened
+        // to be sent while connected.
+        if let Some((downloaded, listed)) = self.album_counts.get(key) {
+            return (*downloaded as usize, Some(*listed as i64));
+        }
+
         let downloaded = self
             .photo_thumbnails
             .keys()

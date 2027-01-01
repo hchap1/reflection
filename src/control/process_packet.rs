@@ -179,6 +179,14 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
                 Task::done(Message::SyncStatusReceived(status))
             },
 
+            ArchivedDisplayToControl::AlbumProgress(user_id, album_id, downloaded, listed) => {
+                application.album_counts.insert(
+                    (user_id.to_string(), album_id.to_string()),
+                    (downloaded.to_native(), listed.to_native()),
+                );
+                Task::none()
+            },
+
             ArchivedDisplayToControl::SyncLog(entry) => {
                 let entry = rkyv::deserialize::<SyncLogEntry, rkyv::rancor::Error>(entry)?;
                 Task::done(Message::SyncLogReceived(entry))
