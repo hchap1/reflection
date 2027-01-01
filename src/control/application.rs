@@ -1057,7 +1057,7 @@ impl Application {
             )
             .push(overlay_switch(
                 "Location map",
-                "A small world map in the bottom right, pinned where each photo was taken (when the photo records it).",
+                "A small world map in the bottom right, pinned where each photo was taken. Hidden for photos that do not record a location.",
                 self.appearance.show_location,
                 Message::ToggleLocation,
             ))

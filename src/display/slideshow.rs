@@ -5,7 +5,8 @@
 //! whose fragment shader fits the blurred backdrop (cover) and the photo
 //! (contain) for both the outgoing and incoming slide, mixes them by the
 //! crossfade's progress, then composites the optional overlays: a world map
-//! with a pin in the bottom right, and the plate the date sits on in the
+//! with a pin in the bottom right (for photos that record where they were
+//! taken), and the plate the date sits on in the
 //! bottom left (its text is drawn by iced on top; see [`date_plate`]).
 //! Nothing is alpha-blended onto what was drawn before.
 //!
@@ -721,11 +722,12 @@ fn draw_pin(base: vec3<f32>, px: vec2<f32>, tip: vec2<f32>, alpha: f32) -> vec3<
     return c;
 }
 
-// A translucent dark plate with a faint light rim, behind an overlay
-fn draw_plate(base: vec3<f32>, px: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
+// A translucent dark plate with a faint light rim, behind an overlay, at
+// opacity `alpha`
+fn draw_plate(base: vec3<f32>, px: vec2<f32>, rect: vec4<f32>, alpha: f32) -> vec3<f32> {
     let d = rounded_rect(px, rect, u.style.y);
-    var c = mix(base, vec3<f32>(0.0), 0.42 * coverage(d));
-    c = mix(c, colour(vec3<f32>(1.0)), 0.14 * coverage(abs(d + 0.5) - 0.5));
+    var c = mix(base, vec3<f32>(0.0), alpha * 0.42 * coverage(d));
+    c = mix(c, colour(vec3<f32>(1.0)), alpha * 0.14 * coverage(abs(d + 0.5) - 0.5));
     return c;
 }
 
@@ -759,18 +761,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let px = in.uv * u.screen.xy;
 
     if (u.flags.y > 0.5) {
-        c = draw_plate(c, px, u.date_rect);
+        c = draw_plate(c, px, u.date_rect, 1.0);
     }
 
-    if (u.flags.x > 0.5) {
-        c = draw_plate(c, px, u.map_rect);
+    // The map is only shown for photos that record where they were taken,
+    // fading in or out with the photo when only one side of a crossfade does.
+    let map_alpha = u.flags.x * mix(u.flags.w, u.flags.z, progress);
+    if (map_alpha > 0.0) {
+        c = draw_plate(c, px, u.map_rect, map_alpha);
 
         let lo = u.map_rect.xy + vec2<f32>(u.style.z);
         let size = u.map_rect.zw - u.map_rect.xy - vec2<f32>(2.0 * u.style.z);
         let map_uv = (px - lo) / size;
         let land = textureSampleLevel(world_map, smp, clamp(map_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
         if (inside(map_uv)) {
-            c = mix(c, colour(vec3<f32>(1.0)), 0.5 * land);
+            c = mix(c, colour(vec3<f32>(1.0)), map_alpha * 0.5 * land);
         }
 
         // With both photos located the pin glides from one place to the
