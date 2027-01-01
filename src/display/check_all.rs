@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::{Stream, StreamExt};
-use onedrive_albums::api::photos::get_photos;
+use onedrive_albums::api::photos::{SkippedItem, get_photos_reporting_skipped};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
@@ -142,9 +142,17 @@ async fn sync(download_permit: Arc<Semaphore>, mut reporter: Reporter) {
         }
 
         match list_album(album).await {
-            Ok((total, new)) => {
+            Ok((total, new, skipped)) => {
                 new_photos += new;
                 reporter.log(format!("Album \"{}\": {total} photos, {new} new", album.name));
+                if !skipped.is_empty() {
+                    reporter.log(format!(
+                        "Album \"{}\": left out {} item(s) that are not usable photos ({})",
+                        album.name,
+                        skipped.len(),
+                        summarise_skipped(&skipped)
+                    ));
+                }
                 if new > 0 {
                     reporter.send(SyncEvent::AlbumUpdated(album.clone()));
                 }
@@ -190,9 +198,26 @@ async fn sync(download_permit: Arc<Semaphore>, mut reporter: Reporter) {
     reporter.send(SyncEvent::Finished { new_photos, errors });
 }
 
+/// Group skipped items by reason, with an example name for each:
+/// `3 × MissingImageMetadata (e.g. clip.mov)`.
+fn summarise_skipped(skipped: &[SkippedItem]) -> String {
+    let mut reasons: Vec<(String, usize, String)> = Vec::new();
+    for item in skipped {
+        match reasons.iter_mut().find(|(reason, ..)| *reason == item.reason) {
+            Some((_, count, _)) => *count += 1,
+            None => reasons.push((item.reason.clone(), 1, item.name.clone())),
+        }
+    }
+    reasons
+        .into_iter()
+        .map(|(reason, count, example)| format!("{count} × {reason} (e.g. {example})"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// List one album's photos from OneDrive into the database, returning how
-/// many it holds and how many of those are new.
-async fn list_album(album: &Album) -> Res<(u32, u32)> {
+/// many it holds, how many of those are new, and the items left out.
+async fn list_album(album: &Album) -> Res<(u32, u32, Vec<SkippedItem>)> {
     let mut user = SQL::select_user_by_id(album.user_id.clone())
         .await?
         .ok_or(Error::NoSuchUserInDatabase)?;
@@ -204,7 +229,7 @@ async fn list_album(album: &Album) -> Res<(u32, u32)> {
         .map(|photo| photo.id)
         .collect();
 
-    let photos = get_photos(album.id.clone(), access_token).await?;
+    let (photos, skipped) = get_photos_reporting_skipped(album.id.clone(), access_token).await?;
     let total = photos.len() as u32;
     let mut new = 0;
 
@@ -224,12 +249,12 @@ async fn list_album(album: &Album) -> Res<(u32, u32)> {
             height: photo.height as i64,
             latitude: photo.location.as_ref().map(|loc| loc.latitude),
             longitude: photo.location.as_ref().map(|loc| loc.longitude),
-            altitude: photo.location.as_ref().map(|loc| loc.altitude),
+            altitude: photo.location.as_ref().and_then(|loc| loc.altitude),
             size: Some(photo.size as i64)
         }).await?;
     }
 
-    Ok((total, new))
+    Ok((total, new, skipped))
 }
 
 /// Every photo in the database missing its image or its thumbnail

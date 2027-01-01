@@ -6,7 +6,7 @@ use image::DynamicImage;
 use image::GenericImageView;
 use image::ImageBuffer;
 use image::ImageDecoder;
-use onedrive_albums::api::download::get_download_handle;
+use onedrive_albums::api::download::{get_download_handle, get_jpeg_rendition_handle};
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
@@ -43,6 +43,41 @@ pub const MAX_DISPLAY_HEIGHT: u32 = 1080;
 /// Small enough to cross the network promptly on every photo change, while still
 /// being sharp in the control application's preview panel.
 pub const PREVIEW_SIZE: u32 = 512;
+
+/// Largest dimension requested for OneDrive's JPEG rendition of a photo whose
+/// own format cannot be decoded here. Bigger than the screen in either
+/// direction, so a portrait rendition still fills the display's height.
+pub const RENDITION_SIZE: u32 = 2048;
+
+/// Whether a photo must be fetched as a JPEG rendition rather than as its
+/// original file: true for any format the `image` crate cannot read, which in
+/// practice means HEIC/HEIF from iPhones.
+fn needs_rendition(photo_name: &str) -> bool {
+    image::ImageFormat::from_path(photo_name)
+        .map(|format| !format.reading_enabled())
+        .unwrap_or(true)
+}
+
+/// Write `image` to `path` in the format its extension names, or as JPEG when
+/// that format cannot be written (a `.heic` name holding a rendition).
+///
+/// Files are read back by content rather than by extension (see
+/// `from_file_fitted`), so a JPEG under a `.heic` name loads correctly.
+fn save_image(image: &DynamicImage, path: &Path) -> Res<()> {
+    match image::ImageFormat::from_path(path) {
+        Ok(format) if format.writing_enabled() => {
+            // JPEG has no alpha channel
+            if format == image::ImageFormat::Jpeg {
+                DynamicImage::ImageRgb8(image.to_rgb8()).save_with_format(path, format)?;
+            } else {
+                image.save_with_format(path, format)?;
+            }
+        },
+        _ => DynamicImage::ImageRgb8(image.to_rgb8())
+            .save_with_format(path, image::ImageFormat::Jpeg)?,
+    }
+    Ok(())
+}
 
 /// Packed RGBA8 format Image compatible with ICED and RKYV
 #[derive(Clone, Debug, Archive, Serialize, Deserialize)]
@@ -276,15 +311,9 @@ impl ReflectionImage {
 
         tokio::task::spawn_blocking(
             move || {
-                dynamic_image
-                    .save(path)?;
-
-                thumbnail_image
-                    .save(thumbnail_path)?;
-
-                display_image
-                    .to_rgb8()
-                    .save(display_path)?;
+                save_image(&dynamic_image, &path)?;
+                save_image(&thumbnail_image, &thumbnail_path)?;
+                save_image(&DynamicImage::ImageRgb8(display_image.to_rgb8()), &display_path)?;
 
                 Ok::<(), Error>(())
             }
@@ -304,12 +333,27 @@ impl ReflectionImage {
 
         let file = File::create(&download_target).await?;
         let mut buf_writer = BufWriter::new(file);
-        let mut byte_stream = get_download_handle(access_token, photo.id.clone())
-            .await?;
 
-        while let Some(bytes) = byte_stream.next().await {
-            let bytes = bytes?;
-            buf_writer.write_all(&bytes).await?;
+        // Formats that cannot be decoded here are fetched as a JPEG that
+        // OneDrive renders from the original, instead of failing on every sync.
+        if needs_rendition(&photo.name) {
+            let mut byte_stream = get_jpeg_rendition_handle(
+                access_token,
+                photo.id.clone(),
+                RENDITION_SIZE,
+                RENDITION_SIZE
+            ).await?;
+
+            while let Some(bytes) = byte_stream.next().await {
+                buf_writer.write_all(&bytes?).await?;
+            }
+        } else {
+            let mut byte_stream = get_download_handle(access_token, photo.id.clone())
+                .await?;
+
+            while let Some(bytes) = byte_stream.next().await {
+                buf_writer.write_all(&bytes?).await?;
+            }
         }
 
         buf_writer.flush()

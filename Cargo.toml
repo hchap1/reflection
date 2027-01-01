@@ -18,3 +18,10 @@ bytes = "1.11.1"
 futures-util = "0.3.32"
 reqwest = "0.13.4"
 
+
+# A patched copy of onedrive-albums 0.1.8, until the fixes are released upstream:
+# optional photo altitude, per-item album parsing (one odd item no longer loses
+# the rest of the album), JPEG renditions for formats such as HEIC, and logging
+# of refused token refreshes. See vendor/onedrive-albums.
+[patch.crates-io]
+onedrive-albums = { path = "vendor/onedrive-albums" }
