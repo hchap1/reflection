@@ -22,21 +22,69 @@ use crate::error::Error;
 use crate::error::Res;
 
 /// Authenticate a user, add to the database and then return the new user
-async fn authenticate(temporary_token: String, pkce_verifier: String) -> Res<User> {
+///
+/// With `expected_user_id`, the sign-in renews that existing user and is
+/// refused, storing nothing, if it turns out to be a different account.
+async fn authenticate(
+    temporary_token: String,
+    pkce_verifier: String,
+    expected_user_id: Option<String>
+) -> Res<User> {
     let token_set = post_oauth2_code(temporary_token, pkce_verifier).await?;
-    let user = get_user(token_set.access_token).await?;
+    let drive_user = get_user(token_set.access_token.clone()).await?;
 
-    let user = User {
-        id: user.id,
-        email: user.email,
-        name: user.display_name,
-        refresh_token: token_set.refresh_token,
+    if let Some(expected_id) = expected_user_id
+        && drive_user.id != expected_id
+    {
+        let expected = SQL::select_user_by_id(expected_id.clone())
+            .await?
+            .and_then(|user| user.email.or(user.name))
+            .unwrap_or(expected_id);
+
+        let got = drive_user.email
+            .or(drive_user.display_name)
+            .unwrap_or(drive_user.id);
+
+        return Err(Error::WrongAccount(format!(
+            "expected {expected}, but the browser signed in as {got}"
+        )));
+    }
+
+    let mut user = User {
+        id: drive_user.id,
+        email: drive_user.email,
+        name: drive_user.display_name,
+        refresh_token: token_set.refresh_token.clone(),
         expiry_date_time: token_set.absolute_expiration as i64
     };
 
-    SQL::insert_or_update_user(&user).await?;
+    // Saves the user and caches the access token, replacing any token held
+    // from an earlier (possibly expired) login of the same account.
+    Authentication::store(&mut user, token_set).await?;
 
     Ok(user)
+}
+
+/// Report the outcome of a sign-in to the control applications.
+///
+/// A new or renewed login may unblock albums that could not be synced before,
+/// so a successful one syncs straight away rather than at the next poll. A
+/// failed one is reported back, since the person who just finished signing in
+/// in a browser is otherwise left with no sign anything went wrong.
+fn authentication_result(res: Res<User>) -> Message {
+    match res {
+        Ok(user) => Message::Batch(vec![
+            Message::Send(DisplayToControl::UserInformation(user.into())),
+            Message::SynchronisePhotos
+        ]),
+        Err(e) => Message::Batch(vec![
+            Message::Send(DisplayToControl::AuthenticationRejected(match &e {
+                Error::WrongAccount(reason) => format!("Wrong account: {reason}"),
+                other => format!("Sign-in failed: {other}")
+            })),
+            Message::Error(e)
+        ])
+    }
 }
 
 pub fn own_album(album: &ArchivedAlbum) -> Album {
@@ -185,14 +233,20 @@ pub fn process_packet(
         ArchivedControlToDisplay::Authenticated(temporary_token, pkce_verifier) => Task::perform(
             authenticate(
                 temporary_token.to_string(),
-                pkce_verifier.to_string()
+                pkce_verifier.to_string(),
+                None
             ),
-            |res| match res {
-                Ok(user) => Message::Send(
-                    DisplayToControl::UserInformation(user.into())
-                ),
-                Err(e) => Message::Error(e)
-            }
+            authentication_result
+        ),
+
+        // Sign an existing user in again, checking it is the same account
+        ArchivedControlToDisplay::Reauthenticate(user_id, temporary_token, pkce_verifier) => Task::perform(
+            authenticate(
+                temporary_token.to_string(),
+                pkce_verifier.to_string(),
+                Some(user_id.to_string())
+            ),
+            authentication_result
         ),
 
         ArchivedControlToDisplay::RequestAlbumsBelongingToUser(obfuscated_user) => {

@@ -90,6 +90,9 @@ pub enum Error {
 
     #[error("Failed to lock mutex")]
     MutexLockFailed,
+
+    #[error("Signed in to a different account than the one being renewed: {}", .0)]
+    WrongAccount(String),
 }
 
 impl From<sqlx::Error> for Error {

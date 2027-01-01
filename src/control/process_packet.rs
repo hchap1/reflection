@@ -59,7 +59,8 @@ fn own_user(user: &ArchivedObfuscatedUser) -> ObfuscatedUser {
             ArchivedOption::Some(email) => Some(email.to_string()),
             ArchivedOption::None => None
         },
-        expiry_date_time: user.expiry_date_time.into()
+        expiry_date_time: user.expiry_date_time.into(),
+        needs_sign_in: user.needs_sign_in
     }
 }
 
@@ -163,6 +164,13 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
 
             // Liveness only — `Message::Recv` has already recorded its arrival.
             ArchivedDisplayToControl::Pong => Task::none(),
+
+            // Shown until dismissed: it answers a sign-in the user just went
+            // through in a browser, so it must not vanish before it is read.
+            ArchivedDisplayToControl::AuthenticationRejected(reason) => {
+                application.notice = Some(reason.to_string());
+                Task::none()
+            },
 
             ArchivedDisplayToControl::SettingsInformation(period, blur_duration) => {
                 Task::done(Message::SettingsReceived(

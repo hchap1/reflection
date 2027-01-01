@@ -102,6 +102,17 @@ pub enum Message {
     // Request a synchronisation of photos / files
     SynchronisePhotos,
     SynchroniseFiles,
+
+    // A synchronisation (photos, then files) has run to completion or failed
+    SyncFinished,
+
+    // Add photos newly recorded in the database to the album on screen:
+    // (album_id, user_id, every photo the database holds for that album)
+    MergeActiveAlbum,
+    MergePhotosInActive(String, String, Vec<Photo>),
+
+    // Tell control applications about users whose login status changed
+    BroadcastUsers(Vec<crate::backend::database::sql::User>),
     
     Error(Error),
 
@@ -159,6 +170,14 @@ const SERVER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30)
 const AUTH_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(2);
 const AUTH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How often the albums are checked against OneDrive for new photos.
+///
+/// Each check lists every album, so it is kept well clear of Graph's rate
+/// limits, while a photo added from a phone still shows up within minutes. It
+/// also renews access tokens as they near expiry, which keeps the long-lived
+/// refresh tokens in regular use.
+const SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 impl Fade {
     /// 0.0 at the start of the fade, 1.0 once it has finished.
     fn progress(&self) -> f32 {
@@ -193,6 +212,14 @@ pub struct Application {
 
     // Current backoff between attempts to authenticate
     auth_retry_delay: std::time::Duration,
+
+    // Periodic synchronisation. Polling starts once authentication first
+    // succeeds. Only one sync runs at a time; a request made while one is
+    // running (a new album, a new login) is remembered and run straight after,
+    // rather than dropped until the next poll.
+    sync_enabled: bool,
+    sync_in_flight: bool,
+    sync_pending: bool,
 
     // Cycle timing. `cycle_generation` and `first_delay` together identify the
     // current cycling timer; changing either rebuilds the subscription. They are
@@ -251,7 +278,10 @@ impl Application {
             preload_in_flight: false,
             settling_until: None,
             server_retry_delay: SERVER_RETRY_MIN,
-            auth_retry_delay: AUTH_RETRY_MIN
+            auth_retry_delay: AUTH_RETRY_MIN,
+            sync_enabled: false,
+            sync_in_flight: false,
+            sync_pending: false
         }
     }
     
@@ -385,10 +415,27 @@ impl Application {
             },
 
             // Obtain a usable access token
+            //
+            // Users are refreshed independently. Only when every one of them
+            // fails is this treated as "no internet yet" and retried; a single
+            // login that has expired is logged, and the rest carry on syncing.
             Message::RunAuthentication => {
-                Task::future(Authentication::create_initial())
+                Task::future(Authentication::refresh_all())
                 .map(|res| match res {
-                    Ok(()) => Message::AuthenticationReady,
+                    Ok(mut summary) => {
+                        let broadcast = Message::BroadcastUsers(
+                            std::mem::take(&mut summary.changed)
+                        );
+                        if summary.all_failed() {
+                            let (_, error) = summary.failures.swap_remove(0);
+                            return Message::Batch(vec![
+                                broadcast,
+                                Message::AuthenticationFailed(error)
+                            ]);
+                        }
+                        log_refresh_failures(&summary.failures);
+                        Message::Batch(vec![broadcast, Message::AuthenticationReady])
+                    },
                     Err(e) => Message::AuthenticationFailed(e)
                 })
             },
@@ -470,23 +517,52 @@ impl Application {
                 // this attempt may have climbed to.
                 self.auth_retry_delay = AUTH_RETRY_MIN;
 
+                // From here on the albums are re-checked every SYNC_INTERVAL
+                self.sync_enabled = true;
+
                 Task::done(Message::SynchronisePhotos)
             },
 
             // Update the database photo records to match that of the current albums
             // Then, synchronise files
-            Message::SynchronisePhotos => Task::future(synchronise_photos())
+            //
+            // Runs at start-up, on every poll, and whenever an album or login is
+            // added. Access tokens near expiry are renewed first, so a sync
+            // never starts with a token that lapses halfway through.
+            Message::SynchronisePhotos => {
+                if self.sync_in_flight {
+                    self.sync_pending = true;
+                    return Task::none();
+                }
+                self.sync_in_flight = true;
+
+                println!("Sync started");
+
+                Task::future(async {
+                    let summary = Authentication::refresh_all().await?;
+                    log_refresh_failures(&summary.failures);
+                    Ok::<_, Error>((summary.changed, synchronise_photos().await?))
+                })
                 .map(|res| match res {
-                    Ok(issues) => Message::Batch(
+                    // New photo records are in the database now, so add them to
+                    // the rotation before their files arrive. Until a file has
+                    // downloaded, the switch simply skips that photo, exactly as
+                    // it does for an album still downloading at start-up.
+                    Ok((changed, issues)) => Message::Batch(
                         issues.into_iter()
                             .map(|(string, res)| Message::Error(
                                 Error::DownloadError(format!("{res:?} : {string}"))
                             ))
-                            .chain(vec![Message::SynchroniseFiles])
+                            .chain(vec![
+                                Message::BroadcastUsers(changed),
+                                Message::MergeActiveAlbum,
+                                Message::SynchroniseFiles
+                            ])
                             .collect()
                     ),
-                    Err(e) => Message::Error(e)
-                }),
+                    Err(e) => Message::Batch(vec![Message::Error(e), Message::SyncFinished])
+                })
+            },
 
             // Downloads all files for photos where the thumbnail / image do not exist
             Message::SynchroniseFiles => Task::future(synchronise_files(self.download_permit.clone()))
@@ -496,10 +572,99 @@ impl Application {
                             .map(|(string, res)| Message::Error(
                                 Error::DownloadError(format!("{res:?} : {string}"))
                             ))
+                            .chain(vec![Message::SyncFinished])
                             .collect()
                     ),
-                    Err(e) => Message::Error(e)
+                    Err(e) => Message::Batch(vec![Message::Error(e), Message::SyncFinished])
                 }),
+
+            Message::SyncFinished => {
+                self.sync_in_flight = false;
+                println!("Sync finished");
+
+                let mut tasks = Vec::new();
+
+                // Nothing was showing (an album whose photos had not downloaded
+                // yet): try now rather than waiting for the next cycle tick.
+                if self.current_handle.is_none() {
+                    tasks.push(Task::done(Message::LoadNextImage));
+                }
+
+                if self.sync_pending {
+                    self.sync_pending = false;
+                    tasks.push(Task::done(Message::SynchronisePhotos));
+                }
+
+                Task::batch(tasks)
+            },
+
+            // Connected control applications refresh their user list from
+            // these. Nothing is sent while no server is running: a control
+            // application that connects later asks for every user anyway.
+            Message::BroadcastUsers(users) => {
+                if users.is_empty() || self.node.is_none() {
+                    return Task::none();
+                }
+                Task::batch(users.into_iter().map(|user| Task::done(
+                    Message::Send(DisplayToControl::UserInformation(user.into()))
+                )))
+            },
+
+            // Re-read the active album's photos from the database
+            Message::MergeActiveAlbum => match self.active_album.as_ref() {
+                Some(album) => {
+                    let album_id = album.id.clone();
+                    let user_id = album.user_id.clone();
+                    Task::perform(
+                        SQL::select_photos_by_album(album_id.clone(), user_id.clone()),
+                        move |res| match res {
+                            Ok(photos) => Message::MergePhotosInActive(
+                                album_id.clone(), user_id.clone(), photos
+                            ),
+                            Err(e) => Message::Error(e)
+                        }
+                    )
+                },
+                None => Task::none()
+            },
+
+            // Append photos the rotation does not have yet.
+            //
+            // Appending, rather than replacing the list as an album change does,
+            // keeps every index already held — the photo on screen, the decoded
+            // lookahead, a switch in flight — pointing at the same photo, so the
+            // slideshow carries on undisturbed and reaches the new photos in turn.
+            Message::MergePhotosInActive(album_id, user_id, photos) => {
+                let still_active = self.active_album
+                    .as_ref()
+                    .is_some_and(|album| album.id == album_id && album.user_id == user_id);
+
+                if !still_active {
+                    return Task::none();
+                }
+
+                match self.photos_in_album.lock() {
+                    Ok(mut photos_in_album) => {
+                        let known: std::collections::HashSet<String> = photos_in_album
+                            .iter()
+                            .map(|photo| photo.id.clone())
+                            .collect();
+
+                        let before = photos_in_album.len();
+                        photos_in_album.extend(
+                            photos.into_iter().filter(|photo| !known.contains(&photo.id))
+                        );
+
+                        let added = photos_in_album.len() - before;
+                        if added > 0 {
+                            println!("Added {added} new photo(s) to the rotation");
+                        }
+
+                        Task::none()
+                    },
+                    Err(_) => Task::done(Message::Error(Error::MutexLockFailed))
+                }
+            },
 
             // Once the node has been successfully initialised
             // Take the receiver from the node and keep it in a stream
@@ -1077,6 +1242,23 @@ impl Application {
             }
         ).map(|_| Message::LoadNextImage);
 
+        // Poll OneDrive for new photos. Keyed on the interval alone, so it is
+        // created once and never rebuilt by photo switches or settings changes.
+        let cycle = if self.sync_enabled {
+            Subscription::batch(vec![
+                cycle,
+                Subscription::run_with(SYNC_INTERVAL, |interval| {
+                    let interval = *interval;
+                    IntervalStream::new(tokio::time::interval_at(
+                        tokio::time::Instant::now() + interval,
+                        interval
+                    ))
+                }).map(|_| Message::SynchronisePhotos)
+            ])
+        } else {
+            cycle
+        };
+
         // Frames are drawn while a crossfade runs, and for a short while after it
         // ends (see `SETTLE_DURATION`). A photo sitting still needs none.
         if self.fade.is_some() || self.settling_until.is_some() {
@@ -1153,4 +1335,19 @@ fn photo_layers<'a>(
             .center_x(Length::Fill)
             .center_y(Length::Fill)
     ].into()
+}
+
+/// Report each user whose access token could not be renewed.
+///
+/// Repeated on every poll on purpose: a login that has expired needs someone
+/// to sign in again from a control application, and the log is where that
+/// shows.
+fn log_refresh_failures(failures: &[(crate::backend::database::sql::User, Error)]) {
+    for (user, error) in failures {
+        eprintln!(
+            "Could not refresh the login for {} ({}): {error:?}. Sign in again from a control application if this persists.",
+            user.name.as_deref().unwrap_or("unnamed user"),
+            user.id
+        );
+    }
 }

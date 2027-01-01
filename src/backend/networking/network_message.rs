@@ -2,6 +2,7 @@ use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
 
+use crate::backend::database::authentication_storage::Authentication;
 use crate::backend::database::sql::Album;
 use crate::backend::database::sql::User;
 use crate::backend::database::sql::Photo;
@@ -14,7 +15,14 @@ pub struct ObfuscatedUser {
     pub id: String,
     pub name: Option<String>,
     pub email: Option<String>,
-    pub expiry_date_time: i64
+    pub expiry_date_time: i64,
+
+    // Microsoft refused this user's stored login the last time the display
+    // tried to renew it, so nothing of theirs can sync until someone signs in
+    // again (see `ControlToDisplay::Reauthenticate`). `expiry_date_time` cannot
+    // show this: it is the expiry of a one-hour access token, long past for a
+    // healthy login between refreshes.
+    pub needs_sign_in: bool
 }
 
 impl From<User> for ObfuscatedUser {
@@ -22,6 +30,7 @@ impl From<User> for ObfuscatedUser {
         Self {
             id: user.id,
             name: user.name,
+            needs_sign_in: Authentication::needs_sign_in(&user.id),
             email: user.email,
             expiry_date_time: user.expiry_date_time
         }
@@ -90,6 +99,14 @@ pub enum ControlToDisplay {
     // so the control application polls with this and treats the arrival of any
     // packet (Pong included) as proof the link is still up.
     Ping,
+
+    // Sign an existing user in again, replacing a login Microsoft no longer
+    // accepts: USER_ID, TOKEN, PKCE_VERIFIER.
+    // Unlike `Authenticated`, the display checks the account signed in to is
+    // the one named, and refuses it otherwise, so choosing the wrong account
+    // in the browser cannot quietly add a second user while the first stays
+    // broken. Answered with UserInformation, or AuthenticationRejected.
+    Reauthenticate(String, String, String),
 }
 
 #[derive(Clone, Debug, Archive, Serialize, Deserialize)]
@@ -138,4 +155,8 @@ pub enum DisplayToControl {
 
     // Reply to Ping
     Pong,
+
+    // A sign-in sent by the control application (`Authenticated` or
+    // `Reauthenticate`) did not succeed; the text says why, for display.
+    AuthenticationRejected(String),
 }

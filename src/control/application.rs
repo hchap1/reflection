@@ -97,6 +97,10 @@ pub enum Message {
 
     Authenticate,
 
+    // Sign an existing user in again after their login stopped working
+    Reauthenticate(String),
+    DismissNotice,
+
     // User hover / album loading
     HoverUser(Option<String>),
     LoadUserAlbums(ObfuscatedUser),
@@ -150,6 +154,9 @@ pub struct Application {
     // a link that never produced a single packet can still be judged.
     pub last_seen: Option<Instant>,
     pub waiting_since: Option<Instant>,
+
+    // A message from the display for the user, e.g. a refused sign-in
+    pub notice: Option<String>,
 }
 
 /// How the control application is currently faring against the display.
@@ -191,6 +198,7 @@ impl Default for Application {
             show_settings: false,
             last_seen: None,
             waiting_since: None,
+            notice: None,
         }
     }
 }
@@ -286,6 +294,26 @@ impl Application {
                     Err(e) => Message::Error(e.into()),
                 },
             ),
+
+            // Same browser sign-in as a new user, but sent naming the user it
+            // is meant to renew, so the display can refuse a different account.
+            Message::Reauthenticate(user_id) => {
+                self.notice = None;
+                Task::perform(
+                    oauth2::wrapper::acquire_auth_code(),
+                    move |res| match res {
+                        Ok((code, verifier)) => Message::Send(
+                            ControlToDisplay::Reauthenticate(user_id.clone(), code, verifier)
+                        ),
+                        Err(e) => Message::Error(e.into()),
+                    },
+                )
+            }
+
+            Message::DismissNotice => {
+                self.notice = None;
+                Task::none()
+            }
 
             Message::HoverUser(id) => {
                 self.hovered_user = id;
@@ -453,6 +481,18 @@ impl Application {
             .spacing(8)
             .align_y(Vertical::Center)
             .padding([6, 14]);
+
+        if let Some(notice) = &self.notice {
+            row = row
+                .push(Space::new().width(16))
+                .push(text(notice.as_str()).color(mocha::RED).size(13))
+                .push(
+                    button(text("Dismiss").size(12))
+                        .on_press(Message::DismissNotice)
+                        .style(pill_button_style(mocha::SURFACE1, mocha::MAUVE))
+                        .padding([4, 12]),
+                );
+        }
 
         row = row.push(Space::new().width(Length::Fill));
 
@@ -629,6 +669,23 @@ impl Application {
                 .push(text(name).color(mocha::TEXT).size(14))
                 .spacing(6)
                 .padding([8, 10]);
+
+            // A lapsed login is shown whether or not the card is hovered: it is
+            // the reason an album has stopped updating, and the fix is here.
+            if user.needs_sign_in {
+                let hint = match user.email.as_deref() {
+                    Some(email) => format!("Sign-in expired — sign in as {email}"),
+                    None => String::from("Sign-in expired"),
+                };
+                inner = inner
+                    .push(text(hint).color(mocha::RED).size(12))
+                    .push(
+                        button(text("Sign in again").size(12))
+                            .on_press(Message::Reauthenticate(user.id.clone()))
+                            .style(pill_button_style(mocha::RED, mocha::MAUVE))
+                            .padding([4, 10]),
+                    );
+            }
 
             if is_hovered {
                 inner = inner.push(
