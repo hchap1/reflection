@@ -1,186 +1,322 @@
-use std::collections::HashMap;
+//! Synchronisation of the display's albums with OneDrive.
+//!
+//! A sync renews every user's login, lists each album's photos into the
+//! database, then downloads the files of any photo that does not have them. It
+//! runs as one background task that reports each step as it happens, so the
+//! display can put new photos into rotation the moment they are available and
+//! the control applications can show exactly what is going on.
+
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures_util::{Stream, StreamExt};
 use onedrive_albums::api::photos::get_photos;
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinSet;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::backend::database::authentication_storage::Authentication;
-use crate::backend::database::sql::{Photo, SQL};
+use crate::backend::database::sql::{Album, Photo, SQL, User};
 use crate::backend::directories::image::ReflectionImage;
 use crate::backend::directories::storage::Storage;
+use crate::backend::networking::network_message::SyncPhase;
 use crate::error::{Error, Res};
 
-/// Synchronise images for all photos
-/// Download if missing
-pub async fn synchronise_files(semaphore: Arc<Semaphore>) -> Res<Vec<(String, Res<()>)>> {
-    println!("Synchronising files");
-    
-    // First, collect all photos in the database
-    let photos = SQL::select_all_photos()
-        .await?;
+/// Everything a sync reports while it runs
+#[derive(Clone, Debug)]
+pub enum SyncEvent {
+    Phase(SyncPhase),
+    Log { error: bool, text: String },
 
-    println!("Found photos: {photos:?}");
+    // Users whose need to sign in again changed while renewing logins
+    UsersChanged(Vec<User>),
 
-    let mut issues = Vec::new();
+    // New photo records for this album are now in the database
+    AlbumUpdated(Album),
 
-    // Second, check the download status of each
-    let mut to_be_downloaded = Vec::new();
-    for photo in photos {
-        let res = async {
-            let (photo_path, thumbnail_path) = Storage::get_storage()?
-                .get_photo_path(
-                    &photo.user_id,
-                    &photo.album_id,
-                    &photo.name
-                ).await?;
+    // A photo's files finished downloading
+    Downloaded(Photo),
 
-            let exists = tokio::fs::try_exists(photo_path).await?
-                && tokio::fs::try_exists(thumbnail_path).await?;
+    // Always the last event: photos new to the display, problems logged
+    Finished { new_photos: u32, errors: u32 },
+}
 
-            println!("PHOTO {} EXISTS {exists}", photo.name);
+/// Start a sync, returning the stream of what it does.
+///
+/// The work runs on its own task, so the stream only carries reports and the
+/// sync itself is unaffected by how quickly they are handled.
+pub fn run_sync(download_permit: Arc<Semaphore>) -> impl Stream<Item = SyncEvent> {
+    futures_util::stream::once(async move {
+        let (sender, receiver) = unbounded_channel();
+        tokio::spawn(sync(download_permit, Reporter { sender, errors: 0 }));
+        UnboundedReceiverStream::new(receiver)
+    })
+    .flatten()
+}
 
-            if !exists {
-                to_be_downloaded.push(photo.clone());
-            }
+/// Sends events, counting the problems reported along the way
+struct Reporter {
+    sender: UnboundedSender<SyncEvent>,
+    errors: u32,
+}
 
-            Ok(())
-        }.await;
-
-        if res.is_err() {
-            issues.push((photo.id.clone(), res));
-        }
+impl Reporter {
+    fn send(&self, event: SyncEvent) {
+        // The display dropping the stream is no reason to abandon the sync:
+        // the database and files it produces are still wanted.
+        let _ = self.sender.send(event);
     }
 
-    // Third, record the access_token for each unique user
-    let mut user_access_tokens = HashMap::new();
+    fn phase(&self, phase: SyncPhase) {
+        self.send(SyncEvent::Phase(phase));
+    }
 
-    for photo in &to_be_downloaded {
-        if user_access_tokens.contains_key(&photo.user_id) {
+    fn log(&self, text: impl Into<String>) {
+        let text = text.into();
+        println!("Sync: {text}");
+        self.send(SyncEvent::Log { error: false, text });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        eprintln!("Sync error: {text}");
+        self.errors += 1;
+        self.send(SyncEvent::Log { error: true, text });
+    }
+}
+
+fn user_label(user: &User) -> String {
+    user.name.clone()
+        .or_else(|| user.email.clone())
+        .unwrap_or_else(|| user.id.clone())
+}
+
+async fn sync(download_permit: Arc<Semaphore>, mut reporter: Reporter) {
+    reporter.log("Sync started");
+
+    // 1. Renew logins. A user whose login is refused is skipped for the rest
+    //    of this sync rather than failing again at every album and photo.
+    reporter.phase(SyncPhase::RefreshingLogins);
+
+    let mut refused: HashSet<String> = HashSet::new();
+    match Authentication::refresh_all().await {
+        Ok(summary) => {
+            for (user, error) in &summary.failures {
+                refused.insert(user.id.clone());
+                reporter.error(format!(
+                    "Could not renew the login for {}: {error}. Sign in again if this persists.",
+                    user_label(user)
+                ));
+            }
+            reporter.send(SyncEvent::UsersChanged(summary.changed));
+        },
+        Err(error) => reporter.error(format!("Could not read users: {error}")),
+    }
+
+    // 2. List every album's photos into the database
+    let mut new_photos = 0;
+
+    let albums = match SQL::select_all_albums().await {
+        Ok(albums) => albums,
+        Err(error) => {
+            reporter.error(format!("Could not read albums: {error}"));
+            Vec::new()
+        }
+    };
+
+    if albums.is_empty() {
+        reporter.log("No albums have been added yet");
+    }
+
+    let album_count = albums.len() as u32;
+    for (index, album) in albums.iter().enumerate() {
+        reporter.phase(SyncPhase::ListingAlbums(index as u32, album_count));
+
+        if refused.contains(&album.user_id) {
+            reporter.error(format!(
+                "Skipped album \"{}\": its owner needs to sign in again",
+                album.name
+            ));
             continue;
         }
 
-        let res: Res<()> = async {
+        match list_album(album).await {
+            Ok((total, new)) => {
+                new_photos += new;
+                reporter.log(format!("Album \"{}\": {total} photos, {new} new", album.name));
+                if new > 0 {
+                    reporter.send(SyncEvent::AlbumUpdated(album.clone()));
+                }
+            },
+            Err(error) => reporter.error(format!(
+                "Could not list album \"{}\": {error}",
+                album.name
+            )),
+        }
+    }
+
+    // 3. Download every photo whose files are missing
+    let missing = match photos_missing_files().await {
+        Ok(missing) => missing,
+        Err(error) => {
+            reporter.error(format!("Could not check downloaded files: {error}"));
+            Vec::new()
+        }
+    };
+
+    let (missing, skipped): (Vec<Photo>, Vec<Photo>) = missing
+        .into_iter()
+        .partition(|photo| !refused.contains(&photo.user_id));
+
+    if !skipped.is_empty() {
+        reporter.error(format!(
+            "Skipped downloading {} photo(s) whose owner needs to sign in again",
+            skipped.len()
+        ));
+    }
+
+    if missing.is_empty() {
+        reporter.log("Every photo is downloaded");
+    } else {
+        download_all(missing, download_permit, &mut reporter).await;
+    }
+
+    let errors = reporter.errors;
+    reporter.log(format!(
+        "Sync finished: {new_photos} new photo(s), {errors} problem(s)"
+    ));
+    reporter.phase(SyncPhase::Idle);
+    reporter.send(SyncEvent::Finished { new_photos, errors });
+}
+
+/// List one album's photos from OneDrive into the database, returning how
+/// many it holds and how many of those are new.
+async fn list_album(album: &Album) -> Res<(u32, u32)> {
+    let mut user = SQL::select_user_by_id(album.user_id.clone())
+        .await?
+        .ok_or(Error::NoSuchUserInDatabase)?;
+    let access_token = Authentication::get_access_token(&mut user).await?;
+
+    let known: HashSet<String> = SQL::select_photos_by_album(album.id.clone(), album.user_id.clone())
+        .await?
+        .into_iter()
+        .map(|photo| photo.id)
+        .collect();
+
+    let photos = get_photos(album.id.clone(), access_token).await?;
+    let total = photos.len() as u32;
+    let mut new = 0;
+
+    // TODO remove photos that have been deleted from the album
+    for photo in photos {
+        if !known.contains(&photo.id) {
+            new += 1;
+        }
+
+        SQL::insert_or_update_photo(&Photo {
+            id: photo.id,
+            album_id: album.id.clone(),
+            user_id: album.user_id.clone(),
+            name: photo.name,
+            created_date_time: photo.created_date_time.timestamp(),
+            width: photo.width as i64,
+            height: photo.height as i64,
+            latitude: photo.location.as_ref().map(|loc| loc.latitude),
+            longitude: photo.location.as_ref().map(|loc| loc.longitude),
+            altitude: photo.location.as_ref().map(|loc| loc.altitude),
+            size: Some(photo.size as i64)
+        }).await?;
+    }
+
+    Ok((total, new))
+}
+
+/// Every photo in the database missing its image or its thumbnail
+async fn photos_missing_files() -> Res<Vec<Photo>> {
+    let storage = Storage::get_storage()?;
+    let mut missing = Vec::new();
+
+    for photo in SQL::select_all_photos().await? {
+        let (photo_path, thumbnail_path) = storage
+            .get_photo_path(&photo.user_id, &photo.album_id, &photo.name)
+            .await?;
+
+        let exists = tokio::fs::try_exists(photo_path).await?
+            && tokio::fs::try_exists(thumbnail_path).await?;
+
+        if !exists {
+            missing.push(photo);
+        }
+    }
+
+    Ok(missing)
+}
+
+/// Download `photos`, at most as many at once as `download_permit` allows,
+/// reporting each as it completes.
+async fn download_all(photos: Vec<Photo>, download_permit: Arc<Semaphore>, reporter: &mut Reporter) {
+    let total = photos.len() as u32;
+    reporter.log(format!("Downloading {total} photo(s)"));
+    reporter.phase(SyncPhase::Downloading(0, 0, total));
+
+    // One access token per user, fetched before any download starts
+    let mut tokens: HashMap<String, Res<String>> = HashMap::new();
+    for photo in &photos {
+        if tokens.contains_key(&photo.user_id) {
+            continue;
+        }
+        let token = async {
             let mut user = SQL::select_user_by_id(photo.user_id.clone())
                 .await?
                 .ok_or(Error::NoSuchUserInDatabase)?;
-
-            let token = Authentication::get_access_token(&mut user)
-                .await?;
-
-            user_access_tokens.insert(photo.user_id.to_owned(), token);
-            Ok(())
+            Authentication::get_access_token(&mut user).await
         }.await;
-
-        if res.is_err() {
-            issues.push((photo.id.clone(), res));
-        }
+        tokens.insert(photo.user_id.clone(), token);
     }
 
-    // Finally, download each that didn't have both files
-    let tasks: Vec<_> = to_be_downloaded
-        .into_iter()
-        .filter_map(
-            |photo|
-            if let Some(access_token) = user_access_tokens.get(&photo.user_id) {
-                let access_token_owned = access_token.to_owned();
-                let semaphore_clone = semaphore.clone();
-                Some(
-                    tokio::spawn(
-                        async move {
-                            let permit = semaphore_clone
-                                .acquire_owned() .await?;
+    let mut downloads = JoinSet::new();
+    let (mut done, mut failed) = (0, 0);
 
-                            ReflectionImage::download(permit, access_token_owned, photo)
-                                .await
-                        }
-                    )
-                )
-            } else { None }
-        ).collect();
-
-    for task in tasks {
-        let res = task.await;
-        match res {
-            Ok(res) => match res {
-                Ok(()) => (),
-                Err(e) => issues.push((String::from("DOWNLOAD"), Err(e)))
+    for photo in photos {
+        match tokens.get(&photo.user_id) {
+            Some(Ok(token)) => {
+                let token = token.clone();
+                let permit = download_permit.clone();
+                downloads.spawn(async move {
+                    let result = async {
+                        let permit = permit.acquire_owned().await?;
+                        ReflectionImage::download(permit, token, photo.clone()).await
+                    }.await;
+                    (photo, result)
+                });
             },
-            Err(e) => issues.push((String::from("THREAD"), Err(e.into())))
+            Some(Err(error)) => {
+                failed += 1;
+                reporter.error(format!("Could not download {}: {error}", photo.name));
+            },
+            None => failed += 1,
         }
     }
 
-    Ok(issues)
-}
+    reporter.phase(SyncPhase::Downloading(done, failed, total));
 
-/// Synchronise photos for all albums into database
-/// Pulls down every photo for every album and compares
-/// Does not download image data, just metadata
-pub async fn synchronise_photos() -> Res<Vec<(String, Res<()>)>> {
-    println!("Synchronising photos");
-    
-    // First, retrieve the list of all albums in the database
-    let albums = SQL::select_all_albums()
-        .await?;
-
-    // Second, record the access_token for each unique user
-    let mut issues = Vec::new();
-    let mut user_access_tokens = HashMap::new();
-
-    for album in &albums {
-        if user_access_tokens.contains_key(&album.user_id) {
-            continue;
+    while let Some(joined) = downloads.join_next().await {
+        match joined {
+            Ok((photo, Ok(()))) => {
+                done += 1;
+                reporter.log(format!("Downloaded {}", photo.name));
+                reporter.send(SyncEvent::Downloaded(photo));
+            },
+            Ok((photo, Err(error))) => {
+                failed += 1;
+                reporter.error(format!("Could not download {}: {error}", photo.name));
+            },
+            Err(error) => {
+                failed += 1;
+                reporter.error(format!("A download task failed: {error}"));
+            },
         }
-
-        let res: Res<()> = async {
-            let mut user = SQL::select_user_by_id(album.user_id.clone())
-                .await?
-                .ok_or(Error::NoSuchUserInDatabase)?;
-
-            let token = Authentication::get_access_token(&mut user)
-                .await?;
-
-            user_access_tokens.insert(album.user_id.to_owned(), token);
-            Ok(())
-        }.await;
-
-        if res.is_err() {
-            issues.push((album.id.clone(), res));
-        }
+        reporter.phase(SyncPhase::Downloading(done, failed, total));
     }
-
-    // Third, use the recorded access tokens to pull down
-    // the list of all photos in the albums from onedrive
-    // TODO remove photos that don't have a corresponding album
-    for album in albums {
-        if let Some(access_token) = user_access_tokens.get(&album.user_id) {
-            match get_photos(album.id.clone(), access_token.to_owned()).await {
-                Ok(photos) => {
-                    for photo in photos {
-                        match SQL::insert_or_update_photo(
-                            &Photo {
-                                id: photo.id,
-                                album_id: album.id.clone(),
-                                user_id: album.user_id.clone(),
-                                name: photo.name,
-                                created_date_time: photo.created_date_time.timestamp(),
-                                width: photo.width as i64,
-                                height: photo.height as i64,
-                                latitude: photo.location.as_ref().map(|loc| loc.latitude),
-                                longitude: photo.location.as_ref().map(|loc| loc.longitude),
-                                altitude: photo.location.as_ref().map(|loc| loc.altitude),
-                                size: Some(photo.size as i64)
-                            }
-                        ).await {
-                            Ok(_) => (),
-                            Err(e) => issues.push((String::from("PHOTO_DB_FAILED"), Err(e)))
-                        }
-                    }
-                },
-                Err(e) => issues.push((String::from("ALBUM_FAILED"), Err(e.into())))
-            }
-
-        }
-    }
-
-    Ok(issues)
 }

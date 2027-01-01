@@ -6,6 +6,8 @@ use crate::backend::networking::network_message::ArchivedDisplayToControl;
 use crate::backend::networking::network_message::ArchivedObfuscatedUser;
 use crate::backend::networking::network_message::ControlToDisplay;
 use crate::backend::networking::network_message::ObfuscatedUser;
+use crate::backend::networking::network_message::SyncLogEntry;
+use crate::backend::networking::network_message::SyncStatus;
 use crate::display::process_packet::own_album;
 use crate::error::Res;
 use crate::control::application::Application;
@@ -170,6 +172,16 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
             ArchivedDisplayToControl::AuthenticationRejected(reason) => {
                 application.notice = Some(reason.to_string());
                 Task::none()
+            },
+
+            ArchivedDisplayToControl::SyncStatus(status) => {
+                let status = rkyv::deserialize::<SyncStatus, rkyv::rancor::Error>(status)?;
+                Task::done(Message::SyncStatusReceived(status))
+            },
+
+            ArchivedDisplayToControl::SyncLog(entry) => {
+                let entry = rkyv::deserialize::<SyncLogEntry, rkyv::rancor::Error>(entry)?;
+                Task::done(Message::SyncLogReceived(entry))
             },
 
             ArchivedDisplayToControl::SettingsInformation(period, blur_duration) => {

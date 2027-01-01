@@ -32,8 +32,8 @@ use crate::backend::database::sql::SQL;
 use crate::backend::database::settings::Settings;
 use crate::backend::directories::image::{PREVIEW_SIZE, ReflectionImage};
 use crate::backend::networking::network_message::DisplayToControl;
-use crate::display::check_all::synchronise_files;
-use crate::display::check_all::synchronise_photos;
+use crate::backend::networking::network_message::{SyncLogEntry, SyncPhase, SyncStatus};
+use crate::display::check_all::{SyncEvent, run_sync};
 use crate::display::process_packet::process_packet;
 use crate::error::Error;
 
@@ -99,12 +99,14 @@ pub enum Message {
     NextImageLoaded(u64, usize, ReflectionImage),
     NextImageUnavailable(u64),
     
-    // Request a synchronisation of photos / files
+    // Request a synchronisation with OneDrive
     SynchronisePhotos,
-    SynchroniseFiles,
 
-    // A synchronisation (photos, then files) has run to completion or failed
-    SyncFinished,
+    // A report from the running synchronisation
+    SyncEvent(SyncEvent),
+
+    // Send the current SyncStatus to every control application
+    BroadcastSyncStatus,
 
     // Add photos newly recorded in the database to the album on screen:
     // (album_id, user_id, every photo the database holds for that album)
@@ -213,13 +215,25 @@ pub struct Application {
     // Current backoff between attempts to authenticate
     auth_retry_delay: std::time::Duration,
 
-    // Periodic synchronisation. Polling starts once authentication first
-    // succeeds. Only one sync runs at a time; a request made while one is
-    // running (a new album, a new login) is remembered and run straight after,
-    // rather than dropped until the next poll.
-    sync_enabled: bool,
+    // Periodic synchronisation. Only one sync runs at a time; a request made
+    // while one is running (a new album, a new login, the sync button) is
+    // remembered and run straight after, rather than dropped until the next
+    // poll.
     sync_in_flight: bool,
     sync_pending: bool,
+    sync_phase: SyncPhase,
+
+    // When the next scheduled sync is due: SYNC_INTERVAL after the previous
+    // one finished, so a manual sync also pushes the next one back. None
+    // until the first sync completes, which starts polling.
+    next_sync_at: Option<Instant>,
+
+    // When the last sync finished, the photos it found, the problems it hit
+    last_sync: Option<(Instant, u32, u32)>,
+
+    // Recent sync activity, oldest first, replayed to control applications as
+    // they connect so the history is visible, not just what happens next.
+    pub sync_log: std::collections::VecDeque<(Instant, bool, String)>,
 
     // Cycle timing. `cycle_generation` and `first_delay` together identify the
     // current cycling timer; changing either rebuilds the subscription. They are
@@ -238,6 +252,13 @@ pub struct Application {
     background_handle: Option<Handle>,
     next_photo_idx: Option<usize>,
     next_handle: Option<ReflectionImage>,
+
+    // GPU copies of the upcoming photo, drawn hidden so the renderer has
+    // already uploaded them when the crossfade starts. See `hidden_preload`.
+    // `next_gpu` pairs with `next_handle`; `switch_gpu` is the same handle
+    // carried through a switch in flight, with the index it belongs to.
+    next_gpu: Option<Handle>,
+    switch_gpu: Option<(usize, Handle)>,
 
     // Guards against overlapping / stale image switches (e.g. a switch that's
     // still decoding when the next tick fires, or one that belongs to an album
@@ -273,15 +294,20 @@ impl Application {
             background_handle: None,
             next_photo_idx: None,
             next_handle: None,
+            next_gpu: None,
+            switch_gpu: None,
             switch_in_flight: false,
             switch_generation: 0,
             preload_in_flight: false,
             settling_until: None,
             server_retry_delay: SERVER_RETRY_MIN,
             auth_retry_delay: AUTH_RETRY_MIN,
-            sync_enabled: false,
             sync_in_flight: false,
-            sync_pending: false
+            sync_pending: false,
+            sync_phase: SyncPhase::Idle,
+            next_sync_at: None,
+            last_sync: None,
+            sync_log: std::collections::VecDeque::new()
         }
     }
     
@@ -517,85 +543,96 @@ impl Application {
                 // this attempt may have climbed to.
                 self.auth_retry_delay = AUTH_RETRY_MIN;
 
-                // From here on the albums are re-checked every SYNC_INTERVAL
-                self.sync_enabled = true;
-
                 Task::done(Message::SynchronisePhotos)
             },
 
-            // Update the database photo records to match that of the current albums
-            // Then, synchronise files
+            // Synchronise with OneDrive: renew logins, list albums, download
+            // missing photos. See `check_all` for the steps and what each
+            // reports.
             //
-            // Runs at start-up, on every poll, and whenever an album or login is
-            // added. Access tokens near expiry are renewed first, so a sync
-            // never starts with a token that lapses halfway through.
+            // Runs at start-up, on every poll, whenever an album or login is
+            // added, and on request from a control application.
             Message::SynchronisePhotos => {
                 if self.sync_in_flight {
                     self.sync_pending = true;
-                    return Task::none();
+                    return Task::done(Message::SyncEvent(SyncEvent::Log {
+                        error: false,
+                        text: String::from("A sync is already running; another will start when it finishes"),
+                    }));
                 }
                 self.sync_in_flight = true;
 
-                println!("Sync started");
-
-                Task::future(async {
-                    let summary = Authentication::refresh_all().await?;
-                    log_refresh_failures(&summary.failures);
-                    Ok::<_, Error>((summary.changed, synchronise_photos().await?))
-                })
-                .map(|res| match res {
-                    // New photo records are in the database now, so add them to
-                    // the rotation before their files arrive. Until a file has
-                    // downloaded, the switch simply skips that photo, exactly as
-                    // it does for an album still downloading at start-up.
-                    Ok((changed, issues)) => Message::Batch(
-                        issues.into_iter()
-                            .map(|(string, res)| Message::Error(
-                                Error::DownloadError(format!("{res:?} : {string}"))
-                            ))
-                            .chain(vec![
-                                Message::BroadcastUsers(changed),
-                                Message::MergeActiveAlbum,
-                                Message::SynchroniseFiles
-                            ])
-                            .collect()
-                    ),
-                    Err(e) => Message::Batch(vec![Message::Error(e), Message::SyncFinished])
-                })
+                Task::stream(run_sync(self.download_permit.clone()))
+                    .map(Message::SyncEvent)
             },
 
-            // Downloads all files for photos where the thumbnail / image do not exist
-            Message::SynchroniseFiles => Task::future(synchronise_files(self.download_permit.clone()))
-                .map(|res| match res {
-                    Ok(issues) => Message::Batch(
-                        issues.into_iter()
-                            .map(|(string, res)| Message::Error(
-                                Error::DownloadError(format!("{res:?} : {string}"))
-                            ))
-                            .chain(vec![Message::SyncFinished])
-                            .collect()
-                    ),
-                    Err(e) => Message::Batch(vec![Message::Error(e), Message::SyncFinished])
-                }),
+            Message::SyncEvent(event) => match event {
+                SyncEvent::Phase(phase) => {
+                    self.sync_phase = phase;
+                    Task::done(Message::BroadcastSyncStatus)
+                },
 
-            Message::SyncFinished => {
-                self.sync_in_flight = false;
-                println!("Sync finished");
+                SyncEvent::Log { error, text } => {
+                    const SYNC_LOG_LENGTH: usize = 200;
+                    if self.sync_log.len() >= SYNC_LOG_LENGTH {
+                        self.sync_log.pop_front();
+                    }
+                    self.sync_log.push_back((Instant::now(), error, text.clone()));
 
-                let mut tasks = Vec::new();
+                    if self.node.is_none() {
+                        return Task::none();
+                    }
+                    Task::done(Message::Send(DisplayToControl::SyncLog(SyncLogEntry {
+                        secs_ago: 0,
+                        error,
+                        text
+                    })))
+                },
 
-                // Nothing was showing (an album whose photos had not downloaded
-                // yet): try now rather than waiting for the next cycle tick.
-                if self.current_handle.is_none() {
-                    tasks.push(Task::done(Message::LoadNextImage));
+                SyncEvent::UsersChanged(users) => Task::done(Message::BroadcastUsers(users)),
+
+                // New photo records are in the database, so add them to the
+                // rotation before their files arrive. Until a file has
+                // downloaded, the switch simply skips that photo, exactly as it
+                // does for an album still downloading at start-up.
+                SyncEvent::AlbumUpdated(album) => {
+                    if self.active_album.as_ref() == Some(&album) {
+                        Task::done(Message::MergeActiveAlbum)
+                    } else {
+                        Task::none()
+                    }
+                },
+
+                SyncEvent::Downloaded(photo) => Task::done(Message::DownloadComplete(photo)),
+
+                SyncEvent::Finished { new_photos, errors } => {
+                    self.sync_in_flight = false;
+                    let now = Instant::now();
+                    self.last_sync = Some((now, new_photos, errors));
+                    self.next_sync_at = Some(now + SYNC_INTERVAL);
+
+                    let mut tasks = vec![Task::done(Message::BroadcastSyncStatus)];
+
+                    // Nothing was showing (an album whose photos had not
+                    // downloaded yet): try now rather than at the next tick.
+                    if self.current_handle.is_none() {
+                        tasks.push(Task::done(Message::LoadNextImage));
+                    }
+
+                    if self.sync_pending {
+                        self.sync_pending = false;
+                        tasks.push(Task::done(Message::SynchronisePhotos));
+                    }
+
+                    Task::batch(tasks)
+                },
+            },
+
+            Message::BroadcastSyncStatus => {
+                if self.node.is_none() {
+                    return Task::none();
                 }
-
-                if self.sync_pending {
-                    self.sync_pending = false;
-                    tasks.push(Task::done(Message::SynchronisePhotos));
-                }
-
-                Task::batch(tasks)
+                Task::done(Message::Send(DisplayToControl::SyncStatus(self.sync_status())))
             },
 
             // Connected control applications refresh their user list from
@@ -755,6 +792,8 @@ impl Application {
                     self.switch_generation += 1;
                     self.switch_in_flight = false;
                     self.next_handle = None;
+                    self.next_gpu = None;
+                    self.switch_gpu = None;
                     // Any lookahead decode still running belongs to the old
                     // album; its result will be discarded by generation, so free
                     // the guard for the new one straight away.
@@ -816,6 +855,13 @@ impl Application {
                 self.current_photo_idx = Some(idx);
 
                 let next = self.next_handle.take();
+
+                // Keep the preloaded GPU copy alive (and drawn hidden) while the
+                // switch derives the backdrop, then hand it to ImageDataLoaded.
+                self.switch_gpu = match (next.is_some(), self.next_gpu.take()) {
+                    (true, Some(handle)) => Some((idx, handle)),
+                    _ => None
+                };
                 let generation = self.switch_generation;
                 self.switch_in_flight = true;
 
@@ -980,6 +1026,7 @@ impl Application {
                 // Discard a decode that belongs to an album since replaced
                 if generation == self.switch_generation {
                     self.next_photo_idx = Some(idx);
+                    self.next_gpu = Some(image.clone().into_iced());
                     self.next_handle = Some(image);
                 }
 
@@ -1042,7 +1089,13 @@ impl Application {
                     }
                 };
 
-                let current_handle = current.into_iced();
+                // Use the handle the renderer already holds when this switch
+                // showed the preloaded photo. A new handle, even of identical
+                // pixels, would be a new texture to upload all over again.
+                let current_handle = match self.switch_gpu.take() {
+                    Some((idx, handle)) if idx == current_idx => handle,
+                    _ => current.into_iced()
+                };
 
                 // Start a crossfade from whatever is currently on screen. There
                 // is nothing to fade from on the very first photo, so that one
@@ -1065,6 +1118,7 @@ impl Application {
                 // The cached decode has been consumed by this switch
                 self.next_photo_idx = None;
                 self.next_handle = None;
+                self.next_gpu = None;
                 self.switch_in_flight = false;
 
                 // Anchor the next cycle to when this photo actually appeared, so
@@ -1149,11 +1203,23 @@ impl Application {
 
             // Handle a completed download
             Message::DownloadComplete(photo) => {
+                // The photo is usually in the rotation already, added when its
+                // record was listed; only add it if it is not.
                 if let Some(album) = &self.active_album
                     && album.id == photo.album_id
+                    && album.user_id == photo.user_id
                     && let Ok(mut photos_vec) = self.photos_in_album.lock()
+                    && !photos_vec.iter().any(|known| known.id == photo.id)
                 {
                     photos_vec.push(photo.clone())
+                }
+
+                if self.node.is_none() {
+                    return if self.current_handle.is_none() {
+                        Task::done(Message::LoadNextImage)
+                    } else {
+                        Task::none()
+                    };
                 }
 
                 // Push the newly available photo to the control applications so
@@ -1206,6 +1272,28 @@ impl Application {
 
     }
 
+    /// The synchronisation's current state, for control applications
+    pub fn sync_status(&self) -> SyncStatus {
+        let now = Instant::now();
+        let (last_finished_secs_ago, last_new_photos, last_errors) = match self.last_sync {
+            Some((at, new_photos, errors)) => (
+                Some(now.saturating_duration_since(at).as_secs()),
+                new_photos,
+                errors
+            ),
+            None => (None, 0, 0)
+        };
+
+        SyncStatus {
+            phase: self.sync_phase.clone(),
+            next_sync_in_secs: self.next_sync_at
+                .map(|at| at.saturating_duration_since(now).as_secs()),
+            last_finished_secs_ago,
+            last_new_photos,
+            last_errors,
+        }
+    }
+
     /// Re-anchor the cycling timer against the photo currently on screen.
     ///
     /// Called whenever the period changes so the new value applies immediately:
@@ -1242,21 +1330,21 @@ impl Application {
             }
         ).map(|_| Message::LoadNextImage);
 
-        // Poll OneDrive for new photos. Keyed on the interval alone, so it is
-        // created once and never rebuilt by photo switches or settings changes.
-        let cycle = if self.sync_enabled {
-            Subscription::batch(vec![
+        // Poll OneDrive for new photos. Keyed on when the next sync is due,
+        // which changes only when a sync finishes, so photo switches and
+        // settings changes never rebuild it. If a sync outlasts the interval,
+        // the extra tick just queues one more after it.
+        let cycle = match self.next_sync_at {
+            Some(next_sync_at) => Subscription::batch(vec![
                 cycle,
-                Subscription::run_with(SYNC_INTERVAL, |interval| {
-                    let interval = *interval;
+                Subscription::run_with(next_sync_at, |next_sync_at| {
                     IntervalStream::new(tokio::time::interval_at(
-                        tokio::time::Instant::now() + interval,
-                        interval
+                        tokio::time::Instant::from_std(*next_sync_at),
+                        SYNC_INTERVAL
                     ))
                 }).map(|_| Message::SynchronisePhotos)
-            ])
-        } else {
-            cycle
+            ]),
+            None => cycle
         };
 
         // Frames are drawn while a crossfade runs, and for a short while after it
@@ -1299,6 +1387,15 @@ impl Application {
 
                 layers.push(photo_layers(background, handle, opacity));
 
+                // Drawn first, so underneath the opaque backdrop: invisible, but
+                // enough to make the renderer upload the photo ahead of time.
+                for preload in [self.next_gpu.as_ref(), self.switch_gpu.as_ref().map(|(_, h)| h)]
+                    .into_iter()
+                    .flatten()
+                {
+                    layers.insert(0, hidden_preload(preload));
+                }
+
                 stack(layers).into()
             }
             _ => container(iced::widget::text("No selected handle..."))
@@ -1309,6 +1406,23 @@ impl Application {
                 .into()
         }
     }
+}
+
+/// Draw `handle` as a single pixel, so the renderer uploads it now.
+///
+/// iced uploads an image to the GPU the first time it is drawn, and does so on
+/// a background worker for anything over 2 MiB — every display-sized photo —
+/// skipping the image until the upload lands. A photo first drawn when its
+/// crossfade begins was therefore missing for the opening frames: its blurred
+/// backdrop faded in over the old photo, then the photo popped in. Drawing the
+/// upcoming photo hidden during the quiet period before the switch means it is
+/// already resident when the fade starts. Drawing it every frame also keeps
+/// the renderer from evicting it as unused.
+fn hidden_preload<'a>(handle: &Handle) -> Element<'a, Message> {
+    image(handle.clone())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(1.0))
+        .into()
 }
 
 /// One photo as it is composited on screen: a blurred cover-fitted backdrop with

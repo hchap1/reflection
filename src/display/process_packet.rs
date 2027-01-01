@@ -17,6 +17,8 @@ use crate::backend::directories::image::ReflectionImage;
 use crate::backend::networking::network_message::ArchivedControlToDisplay;
 use crate::backend::networking::network_message::ControlToDisplay;
 use crate::backend::networking::network_message::DisplayToControl;
+use crate::backend::networking::network_message::SyncLogEntry;
+use crate::display::check_all::SyncEvent;
 use crate::display::application::Message;
 use crate::error::Error;
 use crate::error::Res;
@@ -356,6 +358,31 @@ pub fn process_packet(
 
             Task::batch(tasks)
         }
+
+        // Report the sync state, then replay the recent activity log so a
+        // control application that has just connected sees the history too.
+        ArchivedControlToDisplay::RequestSyncStatus => {
+            let now = std::time::Instant::now();
+            let mut messages = vec![Message::Send(
+                DisplayToControl::SyncStatus(application.sync_status())
+            )];
+            messages.extend(application.sync_log.iter().map(|(at, error, text)| {
+                Message::Send(DisplayToControl::SyncLog(SyncLogEntry {
+                    secs_ago: now.saturating_duration_since(*at).as_secs(),
+                    error: *error,
+                    text: text.clone()
+                }))
+            }));
+            Task::done(Message::Batch(messages))
+        },
+
+        ArchivedControlToDisplay::SyncNow => Task::done(Message::Batch(vec![
+            Message::SyncEvent(SyncEvent::Log {
+                error: false,
+                text: String::from("Sync requested from a control application")
+            }),
+            Message::SynchronisePhotos
+        ])),
 
         // Liveness probe from a control application
         ArchivedControlToDisplay::Ping => Task::done(

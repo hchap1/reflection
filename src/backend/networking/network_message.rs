@@ -37,6 +37,48 @@ impl From<User> for ObfuscatedUser {
     }
 }
 
+/// What the display's synchronisation with OneDrive is doing right now
+#[derive(Clone, Debug, PartialEq, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub enum SyncPhase {
+    Idle,
+    // Renewing each user's access token
+    RefreshingLogins,
+    // Listing the photos of each album: (albums done, albums in all)
+    ListingAlbums(u32, u32),
+    // Downloading photos whose files are missing: (done, failed, in all)
+    Downloading(u32, u32, u32),
+}
+
+/// A snapshot of the synchronisation, sent whenever it changes
+#[derive(Clone, Debug, PartialEq, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct SyncStatus {
+    pub phase: SyncPhase,
+
+    // Seconds until the next scheduled sync, counted from when this status was
+    // sent (relative, so the two machines' clocks need not agree). None while
+    // polling has not started — no login has worked yet since start-up.
+    pub next_sync_in_secs: Option<u64>,
+
+    // Outcome of the most recent completed sync, if any: how long ago it
+    // finished in seconds (relative, as above), photos new to the display,
+    // and the number of problems logged.
+    pub last_finished_secs_ago: Option<u64>,
+    pub last_new_photos: u32,
+    pub last_errors: u32,
+}
+
+/// One line of the display's sync activity log
+#[derive(Clone, Debug, PartialEq, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct SyncLogEntry {
+    // Seconds ago this happened, as of sending
+    pub secs_ago: u64,
+    pub error: bool,
+    pub text: String,
+}
+
 // TODO SECURITY
 
 // Communication channel between display / control application
@@ -107,6 +149,14 @@ pub enum ControlToDisplay {
     // in the browser cannot quietly add a second user while the first stays
     // broken. Answered with UserInformation, or AuthenticationRejected.
     Reauthenticate(String, String, String),
+
+    // Ask for the current SyncStatus and the recent sync activity log.
+    // Answered with one SyncStatus followed by a SyncLog per remembered entry.
+    RequestSyncStatus,
+
+    // Start a sync now rather than waiting for the next scheduled one. If one
+    // is already running, another follows straight after it.
+    SyncNow,
 }
 
 #[derive(Clone, Debug, Archive, Serialize, Deserialize)]
@@ -159,4 +209,11 @@ pub enum DisplayToControl {
     // A sign-in sent by the control application (`Authenticated` or
     // `Reauthenticate`) did not succeed; the text says why, for display.
     AuthenticationRejected(String),
+
+    // The synchronisation's state changed. Broadcast to every control
+    // application, and sent in answer to RequestSyncStatus.
+    SyncStatus(SyncStatus),
+
+    // A line of sync activity, broadcast as it happens
+    SyncLog(SyncLogEntry),
 }

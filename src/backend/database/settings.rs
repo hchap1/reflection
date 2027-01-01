@@ -8,8 +8,11 @@ use crate::backend::database::sql::SQL;
 use crate::error::Res;
 
 /// Seconds a photo stays on screen before the next one is loaded.
+///
+/// The ceiling is a full day, so the frame can also be used to show one photo
+/// a day; anything in between can be typed exactly in the control application.
 pub const PERIOD_MIN: f32 = 0.1;
-pub const PERIOD_MAX: f32 = 120.0;
+pub const PERIOD_MAX: f32 = 24.0 * 60.0 * 60.0;
 pub const PERIOD_DEFAULT: f32 = 10.0;
 
 /// Seconds spent crossfading from the outgoing photo to the incoming one.
@@ -96,5 +99,147 @@ impl Settings {
 
     pub fn blur_duration(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f32(self.blur_duration)
+    }
+}
+
+/// Parse a duration typed by a person into seconds.
+///
+/// Accepts a bare number of seconds (`45`, `2.5`), or one or more
+/// number-and-unit parts (`90s`, `5m`, `1h30m`, `1h 30m 15s`, `2.5 min`).
+/// Units are `h`/`hr`/`hour(s)`, `m`/`min`/`minute(s)` and `s`/`sec`/`second(s)`.
+/// Returns `None` for anything else, rather than guessing.
+pub fn parse_duration(input: &str) -> Option<f32> {
+    let input = input.trim().to_ascii_lowercase();
+    if input.is_empty() {
+        return None;
+    }
+
+    if let Ok(seconds) = input.parse::<f32>() {
+        return seconds.is_finite().then_some(seconds);
+    }
+
+    let mut total = 0.0_f32;
+    let mut rest = input.as_str();
+    let mut parts = 0;
+
+    while !rest.trim_start().is_empty() {
+        rest = rest.trim_start();
+
+        let number_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let number: f32 = rest[..number_len].parse().ok()?;
+        rest = rest[number_len..].trim_start();
+
+        let unit_len = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let multiplier = match &rest[..unit_len] {
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            _ => return None,
+        };
+        rest = &rest[unit_len..];
+
+        total += number * multiplier;
+        parts += 1;
+    }
+
+    (parts > 0 && total.is_finite()).then_some(total)
+}
+
+/// Show a duration in seconds the way a person would write it:
+/// `4.9 s`, `2 min 30 s`, `1 h 5 min`.
+pub fn format_duration(seconds: f32) -> String {
+    if seconds < 60.0 {
+        // Whole seconds print without a trailing ".0"
+        return if (seconds - seconds.round()).abs() < 0.05 {
+            format!("{} s", seconds.round() as u32)
+        } else {
+            format!("{seconds:.1} s")
+        };
+    }
+
+    let total = seconds.round() as u32;
+    let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60);
+
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(format!("{hours} h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes} min"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs} s"));
+    }
+    parts.join(" ")
+}
+
+/// Position (0.0 – 1.0) of a period on a logarithmic slider.
+///
+/// The period spans a tenth of a second to a day. On a linear slider every
+/// value a person would actually use would be squeezed into the first pixel,
+/// so each step along the slider multiplies the period instead.
+pub fn period_to_slider(period: f32) -> f32 {
+    let period = period.clamp(PERIOD_MIN, PERIOD_MAX);
+    ((period / PERIOD_MIN).ln() / (PERIOD_MAX / PERIOD_MIN).ln()).clamp(0.0, 1.0)
+}
+
+/// The period at a logarithmic slider position, rounded to a value worth
+/// showing: tenths of a second under ten seconds, whole seconds under two
+/// minutes, then steps of five seconds, a minute, and five minutes.
+pub fn slider_to_period(position: f32) -> f32 {
+    let raw = PERIOD_MIN * (PERIOD_MAX / PERIOD_MIN).powf(position.clamp(0.0, 1.0));
+
+    let step = match raw {
+        r if r < 10.0 => 0.1,
+        r if r < 120.0 => 1.0,
+        r if r < 600.0 => 5.0,
+        r if r < 3600.0 => 60.0,
+        _ => 300.0,
+    };
+
+    ((raw / step).round() * step).clamp(PERIOD_MIN, PERIOD_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("45"), Some(45.0));
+        assert_eq!(parse_duration(" 2.5 "), Some(2.5));
+        assert_eq!(parse_duration("90s"), Some(90.0));
+        assert_eq!(parse_duration("5m"), Some(300.0));
+        assert_eq!(parse_duration("1h30m"), Some(5400.0));
+        assert_eq!(parse_duration("1h 30m 15s"), Some(5415.0));
+        assert_eq!(parse_duration("2.5 min"), Some(150.0));
+        assert_eq!(parse_duration("1 Hour"), Some(3600.0));
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("soon"), None);
+        assert_eq!(parse_duration("5 parsecs"), None);
+        assert_eq!(parse_duration("m"), None);
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(4.9), "4.9 s");
+        assert_eq!(format_duration(10.0), "10 s");
+        assert_eq!(format_duration(150.0), "2 min 30 s");
+        assert_eq!(format_duration(3900.0), "1 h 5 min");
+        assert_eq!(format_duration(86400.0), "24 h");
+    }
+
+    #[test]
+    fn slider_round_trips_through_the_range() {
+        assert_eq!(slider_to_period(0.0), PERIOD_MIN);
+        assert_eq!(slider_to_period(1.0), PERIOD_MAX);
+        for period in [0.5_f32, 5.0, 60.0, 900.0, 7200.0] {
+            let back = slider_to_period(period_to_slider(period));
+            assert!((back - period).abs() / period < 0.1, "{period} -> {back}");
+        }
     }
 }

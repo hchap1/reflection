@@ -3,7 +3,7 @@ use iced::{
     alignment::{Horizontal, Vertical},
     widget::{
         button, checkbox, container, image, image::Handle,
-        mouse_area, slider, text, Column, Row, Scrollable, Space,
+        mouse_area, slider, text, text_input, Column, Row, Scrollable, Space,
     },
     Background, Border, Color, Element, Length, Padding, Subscription, Task,
 };
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use onedrive_albums::authentication::oauth2;
 use rkyv::to_bytes;
 use tokio_stream::wrappers::ReceiverStream;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, VecDeque}, sync::Arc};
 use lan_tcp::networking::node::{Destination, Node, RecvPacket, SendPacket};
 
 use crate::{
@@ -21,7 +21,9 @@ use crate::{
             self, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
         },
         database::sql::{Album, Photo},
-        networking::network_message::{ControlToDisplay, ObfuscatedUser},
+        networking::network_message::{
+            ControlToDisplay, ObfuscatedUser, SyncLogEntry, SyncPhase, SyncStatus,
+        },
     },
     control::process_packet::process_packet,
     error::Error,
@@ -119,10 +121,24 @@ pub enum Message {
     // Settings page
     OpenSettings,
     CloseSettings,
+    // Position (0.0 – 1.0) of the logarithmic period slider
     PeriodChanged(f32),
+    // The typed period, as it is edited and when it is submitted
+    PeriodTextChanged(String),
+    PeriodTextSubmitted,
     BlurDurationChanged(f32),
     CommitSettings,
     SettingsReceived(f32, f32),
+
+    // Synchronisation
+    SyncNow,
+    OpenActivity,
+    CloseActivity,
+    SyncStatusReceived(SyncStatus),
+    SyncLogReceived(SyncLogEntry),
+
+    // Once a second while a sync countdown is shown, to redraw it
+    Tick,
 }
 
 pub struct Application {
@@ -157,6 +173,18 @@ pub struct Application {
 
     // A message from the display for the user, e.g. a refused sign-in
     pub notice: Option<String>,
+
+    // The period as typed into the settings page, and whether the last value
+    // submitted could not be understood
+    pub period_text: String,
+    pub period_text_invalid: bool,
+
+    // The display's sync state and when it arrived (its times are relative to
+    // sending, so they are counted from this moment), plus recent activity,
+    // oldest first, with the moment each line happened.
+    pub sync_status: Option<(Instant, SyncStatus)>,
+    pub sync_log: VecDeque<(Instant, bool, String)>,
+    pub show_activity: bool,
 }
 
 /// How the control application is currently faring against the display.
@@ -199,6 +227,11 @@ impl Default for Application {
             last_seen: None,
             waiting_since: None,
             notice: None,
+            period_text: settings::format_duration(Settings::default().period),
+            period_text_invalid: false,
+            sync_status: None,
+            sync_log: VecDeque::new(),
+            show_activity: false,
         }
     }
 }
@@ -231,12 +264,18 @@ impl Application {
                 self.node = Some(node);
                 self.waiting_since = Some(Instant::now());
 
+                // The display replays its activity log in answer to
+                // RequestSyncStatus, so start from empty rather than doubling up.
+                self.sync_log.clear();
+                self.sync_status = None;
+
                 Task::batch(vec![
                     Task::done(Message::Batch(vec![
                         Message::Send(ControlToDisplay::RequestUsers),
                         Message::Send(ControlToDisplay::RequestAlbums),
                         Message::Send(ControlToDisplay::RequestActive),
                         Message::Send(ControlToDisplay::RequestSettings),
+                        Message::Send(ControlToDisplay::RequestSyncStatus),
                     ])),
                     task,
                 ])
@@ -404,10 +443,37 @@ impl Application {
 
             // Slider drags only move local state; the change is sent on release
             // so dragging does not flood the display application with packets.
-            Message::PeriodChanged(period) => {
-                self.settings = Settings::clamped(period, self.settings.blur_duration);
+            Message::PeriodChanged(position) => {
+                self.settings = Settings::clamped(
+                    settings::slider_to_period(position),
+                    self.settings.blur_duration,
+                );
+                self.period_text = settings::format_duration(self.settings.period);
+                self.period_text_invalid = false;
                 Task::none()
             }
+
+            Message::PeriodTextChanged(text) => {
+                self.period_text = text;
+                self.period_text_invalid = false;
+                Task::none()
+            }
+
+            // A typed period is sent as soon as it is submitted, so the display
+            // switches to it at once (measured from when the current photo
+            // appeared).
+            Message::PeriodTextSubmitted => match settings::parse_duration(&self.period_text) {
+                Some(period) => {
+                    self.settings = Settings::clamped(period, self.settings.blur_duration);
+                    self.period_text = settings::format_duration(self.settings.period);
+                    self.period_text_invalid = false;
+                    Task::done(Message::CommitSettings)
+                }
+                None => {
+                    self.period_text_invalid = true;
+                    Task::none()
+                }
+            },
 
             Message::BlurDurationChanged(blur_duration) => {
                 self.settings = Settings::clamped(self.settings.period, blur_duration);
@@ -424,8 +490,43 @@ impl Application {
             // The display application's authoritative, post-clamp values
             Message::SettingsReceived(period, blur_duration) => {
                 self.settings = Settings::clamped(period, blur_duration);
+                self.period_text = settings::format_duration(self.settings.period);
+                self.period_text_invalid = false;
                 Task::none()
             }
+
+            Message::SyncNow => Task::done(Message::Send(ControlToDisplay::SyncNow)),
+
+            Message::OpenActivity => {
+                self.show_activity = true;
+                Task::none()
+            }
+
+            Message::CloseActivity => {
+                self.show_activity = false;
+                Task::none()
+            }
+
+            Message::SyncStatusReceived(status) => {
+                self.sync_status = Some((Instant::now(), status));
+                Task::none()
+            }
+
+            Message::SyncLogReceived(entry) => {
+                const SYNC_LOG_LENGTH: usize = 300;
+                if self.sync_log.len() >= SYNC_LOG_LENGTH {
+                    self.sync_log.pop_front();
+                }
+                let at = Instant::now()
+                    .checked_sub(Duration::from_secs(entry.secs_ago))
+                    .unwrap_or_else(Instant::now);
+                self.sync_log.push_back((at, entry.error, entry.text));
+                Task::none()
+            }
+
+            // Nothing to do: the redraw that follows every message updates the
+            // countdown.
+            Message::Tick => Task::none(),
 
             Message::None => Task::none(),
         }
@@ -434,7 +535,18 @@ impl Application {
     /// Poll the display so a dropped link is noticed promptly rather than only
     /// when the user next tries to do something and it silently fails.
     pub fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(HEARTBEAT_INTERVAL).map(|_| Message::Heartbeat)
+        let heartbeat = iced::time::every(HEARTBEAT_INTERVAL).map(|_| Message::Heartbeat);
+
+        // Redraw once a second only while there is a sync time on screen to
+        // count.
+        if self.sync_status.is_some() {
+            Subscription::batch(vec![
+                heartbeat,
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
+            ])
+        } else {
+            heartbeat
+        }
     }
 
     /// Current health of the link to the display.
@@ -462,6 +574,193 @@ impl Application {
             (None, Some(_)) => ConnectionStatus::Lost,
             (None, None) => ConnectionStatus::Connecting,
         }
+    }
+
+    /// What the display's sync is doing, when it last ran and when it next
+    /// will, with the controls to run one now and to see the full activity.
+    fn sync_bar(&self) -> Element<'_, Message> {
+        let live = self.connection_status() == ConnectionStatus::Live;
+
+        let mut row = Row::new()
+            .spacing(10)
+            .align_y(Vertical::Center)
+            .padding([6, 14]);
+
+        let syncing = match &self.sync_status {
+            Some((received, status)) => {
+                let elapsed = received.elapsed().as_secs();
+                let syncing = status.phase != SyncPhase::Idle;
+
+                let (colour, phase) = if syncing {
+                    (mocha::BLUE, phase_text(&status.phase))
+                } else {
+                    (mocha::GREEN, String::from("Sync idle"))
+                };
+
+                row = row
+                    .push(text("⟳").color(colour).size(14))
+                    .push(text(phase).color(mocha::TEXT).size(13));
+
+                if let Some(ago) = status.last_finished_secs_ago {
+                    let problems = if status.last_errors == 0 {
+                        String::from("no problems")
+                    } else {
+                        format!("{} problem(s)", status.last_errors)
+                    };
+                    row = row.push(
+                        text(format!(
+                            "· last sync {}: {} new photo(s), {problems}",
+                            relative_time(ago + elapsed),
+                            status.last_new_photos,
+                        ))
+                        .color(if status.last_errors == 0 { mocha::SURFACE1 } else { mocha::RED })
+                        .size(12),
+                    );
+                }
+
+                row = row.push(Space::new().width(Length::Fill));
+
+                let next = match status.next_sync_in_secs {
+                    _ if syncing => String::from("Syncing now"),
+                    Some(secs) => format!("Next sync in {}", countdown(secs.saturating_sub(elapsed))),
+                    None => String::from("Sync starts once a login works"),
+                };
+                row = row.push(text(next).color(mocha::TEXT).size(12));
+
+                syncing
+            }
+            None => {
+                row = row
+                    .push(text("⟳").color(mocha::SURFACE1).size(14))
+                    .push(
+                        text(if live { "Waiting for sync status…" } else { "Sync status unavailable" })
+                            .color(mocha::SURFACE1)
+                            .size(13),
+                    )
+                    .push(Space::new().width(Length::Fill));
+                false
+            }
+        };
+
+        // Pressing it mid-sync still works (another sync follows), but the
+        // label says so rather than implying nothing is happening.
+        let sync_label = if syncing { "Queue another sync" } else { "Sync now" };
+        let mut sync_button = button(text(sync_label).size(12))
+            .style(pill_button_style(mocha::GREEN, mocha::MAUVE))
+            .padding([4, 12]);
+        if live {
+            sync_button = sync_button.on_press(Message::SyncNow);
+        }
+
+        row = row
+            .push(sync_button)
+            .push(
+                button(text(format!("Activity ({})", self.sync_log.len())).size(12))
+                    .on_press(Message::OpenActivity)
+                    .style(pill_button_style(mocha::SURFACE1, mocha::MAUVE))
+                    .padding([4, 12]),
+            );
+
+        container(row)
+            .style(|_| container::Style {
+                background: Some(Background::Color(mocha::BASE)),
+                border: Border {
+                    color: mocha::SURFACE0,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..container::Style::default()
+            })
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// The display's recent sync activity, newest first
+    fn activity_page(&self) -> Element<'_, Message> {
+        let lines = Column::from_iter(self.sync_log.iter().rev().map(|(at, error, line)| {
+            Row::new()
+                .push(
+                    text(relative_time(at.elapsed().as_secs()))
+                        .color(mocha::SURFACE1)
+                        .size(12)
+                        .width(Length::Fixed(90.0)),
+                )
+                .push(
+                    text(line.as_str())
+                        .color(if *error { mocha::RED } else { mocha::TEXT })
+                        .size(13),
+                )
+                .spacing(10)
+                .into()
+        }))
+        .spacing(4);
+
+        let body: Element<'_, Message> = if self.sync_log.is_empty() {
+            text("No sync activity yet.").color(mocha::SURFACE1).size(13).into()
+        } else {
+            Scrollable::new(lines).height(Length::Fixed(420.0)).into()
+        };
+
+        let mut sync_button = button(text("Sync now").size(13))
+            .style(pill_button_style(mocha::GREEN, mocha::MAUVE))
+            .padding([8, 16]);
+        if self.connection_status() == ConnectionStatus::Live {
+            sync_button = sync_button.on_press(Message::SyncNow);
+        }
+
+        let page = container(
+            Column::new()
+                .push(
+                    Row::new()
+                        .push(text("Sync activity").color(mocha::MAUVE).size(20))
+                        .push(Space::new().width(Length::Fill))
+                        .push(
+                            button(text("✕").size(14).color(mocha::TEXT))
+                                .on_press(Message::CloseActivity)
+                                .style(ghost_button_style())
+                                .padding([4, 8]),
+                        )
+                        .align_y(Vertical::Center),
+                )
+                .push(self.sync_bar())
+                .push(body)
+                .push(
+                    Row::new()
+                        .push(Space::new().width(Length::Fill))
+                        .push(sync_button)
+                        .push(
+                            button(text("Done").size(13))
+                                .on_press(Message::CloseActivity)
+                                .style(pill_button_style(mocha::BLUE, mocha::MAUVE))
+                                .padding([8, 16]),
+                        )
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                )
+                .spacing(16)
+                .padding(24),
+        )
+        .style(|_| container::Style {
+            background: Some(Background::Color(mocha::MANTLE)),
+            border: Border {
+                color: mocha::SURFACE1,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .max_width(820);
+
+        container(page)
+            .style(|_| container::Style {
+                background: Some(Background::Color(mocha::MODAL_BG)),
+                ..container::Style::default()
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
@@ -525,6 +824,7 @@ impl Application {
         let base: Element<'_, Message> = container(
             Column::new()
                 .push(self.status_bar())
+                .push(self.sync_bar())
                 .push(
                     Row::new()
                         .push(self.users_panel())
@@ -542,6 +842,8 @@ impl Application {
 
         if self.show_settings {
             iced::widget::stack([base, self.settings_page()]).into()
+        } else if self.show_activity {
+            iced::widget::stack([base, self.activity_page()]).into()
         } else if let Some(add_state) = &self.add_state {
             iced::widget::stack([base, self.add_modal(add_state)]).into()
         } else {
@@ -557,29 +859,68 @@ impl Application {
     fn settings_page(&self) -> Element<'_, Message> {
         let max_blur = settings::max_blur_for(self.settings.period);
 
-        let period_row = Column::new()
+        // The period spans a tenth of a second to a day, so it can be typed
+        // exactly, and the slider moves logarithmically so that every value a
+        // person would pick is reachable rather than crushed into one end.
+        let period_input = text_input("e.g. 45, 90s, 5m, 1h30m", &self.period_text)
+            .on_input(Message::PeriodTextChanged)
+            .on_submit(Message::PeriodTextSubmitted)
+            .size(14)
+            .padding([6, 10])
+            .width(Length::Fixed(180.0));
+
+        let mut period_row = Column::new()
             .push(
                 Row::new()
                     .push(text("Period").color(mocha::TEXT).size(15))
                     .push(Space::new().width(Length::Fill))
                     .push(
-                        text(format!("{:.1} s", self.settings.period))
+                        text(settings::format_duration(self.settings.period))
                             .color(mocha::BLUE)
                             .size(15),
                     )
                     .align_y(Vertical::Center),
             )
             .push(
-                slider(PERIOD_MIN..=PERIOD_MAX, self.settings.period, Message::PeriodChanged)
-                    .step(0.1_f32)
-                    .on_release(Message::CommitSettings),
+                Row::new()
+                    .push(period_input)
+                    .push(
+                        button(text("Apply").size(12))
+                            .on_press(Message::PeriodTextSubmitted)
+                            .style(pill_button_style(mocha::BLUE, mocha::MAUVE))
+                            .padding([6, 12]),
+                    )
+                    .spacing(8)
+                    .align_y(Vertical::Center),
             )
             .push(
-                text("Time each photo stays on screen (0.1 – 120 s)")
-                    .color(mocha::SURFACE1)
-                    .size(12),
+                slider(
+                    0.0..=1.0,
+                    settings::period_to_slider(self.settings.period),
+                    Message::PeriodChanged,
+                )
+                .step(0.001_f32)
+                .on_release(Message::CommitSettings),
             )
             .spacing(6);
+
+        if self.period_text_invalid {
+            period_row = period_row.push(
+                text("Not a duration. Try 45, 90s, 5m or 1h30m.")
+                    .color(mocha::RED)
+                    .size(12),
+            );
+        }
+
+        let period_row = period_row.push(
+            text(format!(
+                "Time each photo stays on screen ({} – {}). Applies immediately, counted from when the current photo appeared.",
+                settings::format_duration(PERIOD_MIN),
+                settings::format_duration(PERIOD_MAX),
+            ))
+            .color(mocha::SURFACE1)
+            .size(12),
+        );
 
         let blur_row = Column::new()
             .push(
@@ -1014,4 +1355,42 @@ fn panel<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// A sync phase in words
+fn phase_text(phase: &SyncPhase) -> String {
+    match phase {
+        SyncPhase::Idle => String::from("Sync idle"),
+        SyncPhase::RefreshingLogins => String::from("Renewing logins…"),
+        SyncPhase::ListingAlbums(done, total) => {
+            format!("Checking albums for new photos ({} of {total})", (done + 1).min(*total))
+        }
+        SyncPhase::Downloading(done, failed, total) => {
+            let mut line = format!("Downloading photos: {} of {total}", done + failed);
+            if *failed > 0 {
+                line.push_str(&format!(", {failed} failed"));
+            }
+            line
+        }
+    }
+}
+
+/// "just now", "42 s ago", "5 min ago", "2 h ago"
+fn relative_time(secs_ago: u64) -> String {
+    match secs_ago {
+        0..=4 => String::from("just now"),
+        5..=59 => format!("{secs_ago} s ago"),
+        60..=3599 => format!("{} min ago", secs_ago / 60),
+        _ => format!("{} h ago", secs_ago / 3600),
+    }
+}
+
+/// A countdown as m:ss, or h:mm:ss past an hour
+fn countdown(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
