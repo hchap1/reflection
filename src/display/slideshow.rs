@@ -135,7 +135,17 @@ pub struct Slideshow {
     pub fill: bool,
     // Size of the overlays: 1 full screen, smaller in a tile
     pub overlay_scale: f32,
+    // The map's size on top of that, a multiple of its standard size
+    pub map_scale: f32,
+    // Travel lines to draw on the map, oldest first, as ((latitude,
+    // longitude), (latitude, longitude)); at most TRAIL_MAX
+    pub trail: Vec<((f32, f32), (f32, f32))>,
+    // How much of the newest line to draw, 0 to 1
+    pub trail_progress: f32,
 }
+
+/// The most travel lines the shader draws
+const TRAIL_MAX: usize = crate::display::application::TRAIL_MAX;
 
 impl<Message> shader::Program<Message> for Slideshow {
     type State = ();
@@ -157,6 +167,9 @@ impl<Message> shader::Program<Message> for Slideshow {
             previous_blank,
             progress,
             overlay_scale: self.overlay_scale,
+            map_scale: self.map_scale,
+            trail: self.trail.iter().rev().take(TRAIL_MAX).rev().copied().collect(),
+            trail_progress: self.trail_progress.clamp(0.0, 1.0),
             preload: self.preload.clone(),
             show_map: self.show_map,
             show_date: self.show_date,
@@ -173,14 +186,17 @@ pub struct Frame {
     previous_blank: bool,
     progress: f32,
     overlay_scale: f32,
+    map_scale: f32,
+    trail: Vec<((f32, f32), (f32, f32))>,
+    trail_progress: f32,
     preload: Vec<Texture>,
     show_map: bool,
     show_date: bool,
     fill: bool,
 }
 
-/// Matches `Uniforms` in the shader: nine vec4s.
-const UNIFORMS_SIZE: u64 = 9 * 16;
+/// Matches `Uniforms` in the shader: ten vec4s, then one per travel line
+const UNIFORMS_SIZE: u64 = (10 + TRAIL_MAX as u64) * 16;
 
 pub struct Pipeline {
     pipeline: wgpu::RenderPipeline,
@@ -209,7 +225,9 @@ impl shader::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("reflection slideshow"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                SHADER.replace("TRAIL_MAX", &TRAIL_MAX.to_string())
+            )),
         });
 
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
@@ -419,10 +437,16 @@ impl Pipeline {
 
 /// Where the map panel sits on a screen (or tile) of the given size, with the
 /// overlays at the given scale: (x0, y0, x1, y1)
-fn map_rect(screen: Size, scale: f32) -> [f32; 4] {
-    let x1 = screen.width - OVERLAY_MARGIN * scale;
-    let y1 = screen.height - OVERLAY_MARGIN * scale;
-    [x1 - MAP_SIZE.width * scale, y1 - MAP_SIZE.height * scale, x1, y1]
+fn map_rect(screen: Size, scale: f32, map_scale: f32) -> [f32; 4] {
+    let margin = OVERLAY_MARGIN * scale;
+    let x1 = screen.width - margin;
+    let y1 = screen.height - margin;
+    // Never wider or taller than the screen leaves room for
+    let size = (MAP_SIZE.width * scale * map_scale)
+        .min(screen.width - 2.0 * margin)
+        .min((screen.height - 2.0 * margin) * MAP_SIZE.width / MAP_SIZE.height)
+        .max(1.0);
+    [x1 - size, y1 - size * MAP_SIZE.height / MAP_SIZE.width, x1, y1]
 }
 
 /// Where the date plate sits: (x0, y0, x1, y1). [`date_plate`] places the
@@ -517,13 +541,13 @@ impl shader::Primitive for Frame {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         let scale = self.overlay_scale;
 
-        let uniforms: [[f32; 4]; 9] = [
+        let mut uniforms: Vec<[f32; 4]> = vec![
             [screen.width, screen.height, self.progress, viewport.scale_factor() as f32],
             dimensions(&self.current),
             dimensions(&self.previous),
             [current_pin[0], current_pin[1], previous_pin[0], previous_pin[1]],
             [flag(self.show_map), flag(self.show_date), current_has_pin, previous_has_pin],
-            map_rect(screen, scale),
+            map_rect(screen, scale, self.map_scale),
             date_rect(screen, scale),
             [
                 flag(pipeline.srgb_output),
@@ -537,7 +561,15 @@ impl shader::Primitive for Frame {
                 flag(self.previous_blank),
                 scale,
             ],
+            [self.trail.len() as f32, self.trail_progress, 0.0, 0.0],
         ];
+        let clamp_latitude = |latitude: f32| latitude.clamp(MAP_LATITUDE_BOTTOM, MAP_LATITUDE_TOP);
+        uniforms.extend((0..TRAIL_MAX).map(|i| match self.trail.get(i) {
+            Some(((from_lat, from_lon), (to_lat, to_lon))) => {
+                [*from_lon, clamp_latitude(*from_lat), *to_lon, clamp_latitude(*to_lat)]
+            }
+            None => [0.0; 4],
+        }));
         let bytes: Vec<u8> = uniforms
             .iter()
             .flatten()
@@ -682,6 +714,11 @@ struct Uniforms {
     // current photo fills, previous photo fills, previous is blank (fade up
     // from black), overlay scale
     slide: vec4<f32>,
+    // number of travel lines, how much of the newest to draw
+    trail_info: vec4<f32>,
+    // travel lines, oldest first: (from longitude, latitude, to longitude,
+    // latitude)
+    trail: array<vec4<f32>, TRAIL_MAX>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -815,6 +852,40 @@ fn draw_plate(base: vec3<f32>, px: vec2<f32>, rect: vec4<f32>, alpha: f32) -> ve
     return c;
 }
 
+// A point along the gentle arc from a to b (map positions): a quadratic
+// curve bowing to the north, by a fifth of the hop's length
+fn arc_point(a: vec2<f32>, b: vec2<f32>, t: f32) -> vec2<f32> {
+    let d = b - a;
+    var bow = vec2<f32>(-d.y, d.x) * 0.2;
+    if (bow.y > 0.0) {
+        bow = -bow;
+    }
+    let control = (a + b) * 0.5 + bow;
+    let s = 1.0 - t;
+    return s * s * a + 2.0 * s * t * control + t * t * b;
+}
+
+// Distance from p to a line segment
+fn segment_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-4), 0.0, 1.0);
+    return length(p - a - ab * t);
+}
+
+// Distance from p to the arc from a to b, drawn from its start up to
+// `until` (0 to 1), as a run of short straight pieces
+fn arc_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, until: f32) -> f32 {
+    let pieces = 12;
+    var nearest = 1e6;
+    var from = a;
+    for (var i = 1; i <= pieces; i++) {
+        let to = arc_point(a, b, until * f32(i) / f32(pieces));
+        nearest = min(nearest, segment_distance(p, from, to));
+        from = to;
+    }
+    return nearest;
+}
+
 // Map position (logical px) of a longitude/latitude on the map inset
 fn map_point(lon_lat: vec2<f32>, lo: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
     let x = (lon_lat.x + 180.0) / 360.0;
@@ -865,13 +936,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             c = mix(c, colour(vec3<f32>(1.0)), map_alpha * 0.5 * land);
         }
 
+        // Travel lines, older ones fainter, kept within the map's plate. The
+        // newest is drawn out as the fade that added it runs.
+        let count = i32(u.trail_info.x);
+        let on_plate = coverage(rounded_rect(px, u.map_rect, u.style.y));
+        if (count > 0 && on_plate > 0.0) {
+            for (var i = 0; i < count; i++) {
+                let line = u.trail[i];
+                var until = 1.0;
+                if (i == count - 1) {
+                    until = smoothstep(0.0, 1.0, u.trail_info.y);
+                }
+                let d = arc_distance(px, map_point(line.xy, lo, size), map_point(line.zw, lo, size), until);
+                let age = f32(i + 1) / f32(count);
+                let strength = map_alpha * on_plate * (0.3 + 0.45 * age);
+                c = mix(c, colour(vec3<f32>(1.0)), strength * coverage(d - 0.7 * u.slide.w));
+            }
+        }
+
         // With both photos located the pin glides from one place to the
-        // other; otherwise it fades out or in with its photo.
+        // other, along the same arc as the travel lines; otherwise it fades
+        // out or in with its photo.
         let eased = smoothstep(0.0, 1.0, progress);
         let current_tip = map_point(u.pins.xy, lo, size);
         let previous_tip = map_point(u.pins.zw, lo, size);
         if (u.flags.z > 0.5 && u.flags.w > 0.5) {
-            c = draw_pin(c, px, mix(previous_tip, current_tip, eased), 1.0);
+            c = draw_pin(c, px, arc_point(previous_tip, current_tip, eased), 1.0);
         } else {
             c = draw_pin(c, px, previous_tip, u.flags.w * (1.0 - progress));
             c = draw_pin(c, px, current_tip, u.flags.z * progress);

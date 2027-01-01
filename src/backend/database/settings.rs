@@ -28,6 +28,11 @@ pub const SHOW_LOCATION_KEY: &str = "show_location";
 pub const SHOW_DATE_KEY: &str = "show_date";
 pub const FILL_MODE_KEY: &str = "fill_mode";
 pub const TILES_KEY: &str = "tiles";
+pub const TRAVEL_LINES_KEY: &str = "travel_lines";
+pub const MAP_SCALE_KEY: &str = "map_scale";
+pub const SCREEN_SCHEDULE_KEY: &str = "screen_schedule";
+pub const SLEEP_AT_KEY: &str = "sleep_at";
+pub const WAKE_AT_KEY: &str = "wake_at";
 
 /// The largest crossfade permitted for a given period.
 ///
@@ -139,10 +144,18 @@ impl std::fmt::Display for FillMode {
     }
 }
 
-/// How photos are presented: how each is fitted to the screen, and what is
-/// drawn over them (a world map pinned where each photo was taken, and the
-/// date it was taken). Fit, with both overlays off, unless changed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Archive, Serialize, Deserialize)]
+/// Limits of the location map's size, as a multiple of its standard size
+pub const MAP_SCALE_MIN: f32 = 0.6;
+pub const MAP_SCALE_MAX: f32 = 2.0;
+
+/// Minutes in a day, the unit of the screen schedule's times
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+
+/// How photos are presented: how each is fitted to the screen, what is drawn
+/// over them (a world map pinned where each photo was taken, with lines
+/// tracing the journey between places, and the date it was taken), whether
+/// four are tiled at once, and when the screen is switched off.
+#[derive(Clone, Copy, Debug, PartialEq, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Appearance {
     pub show_location: bool,
@@ -150,34 +163,113 @@ pub struct Appearance {
     pub fill: FillMode,
     // Four photos at once, in a 2x2 grid
     pub tiles: bool,
+    // Lines on the map between the places successive photos were taken
+    pub travel_lines: bool,
+    // The map's size, a multiple of its standard size
+    pub map_scale: f32,
+    // Switch the screen off each day from `sleep_at` until `wake_at`,
+    // minutes after midnight in local time; the span may cross midnight
+    pub screen_schedule: bool,
+    pub sleep_at: u16,
+    pub wake_at: u16,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            show_location: false,
+            show_date: false,
+            fill: FillMode::Fit,
+            tiles: false,
+            travel_lines: false,
+            map_scale: 1.0,
+            screen_schedule: false,
+            sleep_at: 22 * 60 + 30,
+            wake_at: 7 * 60,
+        }
+    }
 }
 
 impl Appearance {
-    /// Read the overlay switches, treating a missing or unreadable row as off
+    /// Force every value into its valid range; a NaN or an out-of-range time
+    /// from a corrupt row or a malformed packet falls back to the default.
+    pub fn clamped(self) -> Self {
+        let defaults = Self::default();
+        let time = |minutes: u16, default: u16| if minutes < MINUTES_PER_DAY { minutes } else { default };
+        Self {
+            map_scale: if self.map_scale.is_finite() {
+                self.map_scale.clamp(MAP_SCALE_MIN, MAP_SCALE_MAX)
+            } else {
+                defaults.map_scale
+            },
+            sleep_at: time(self.sleep_at, defaults.sleep_at),
+            wake_at: time(self.wake_at, defaults.wake_at),
+            ..self
+        }
+    }
+
+    /// Whether the schedule has the screen off at this many minutes after
+    /// midnight. Off from `sleep_at` (inclusive) to `wake_at` (exclusive),
+    /// wrapping past midnight when `sleep_at` is the later of the two.
+    pub fn scheduled_off_at(&self, minute: u16) -> bool {
+        if !self.screen_schedule || self.sleep_at == self.wake_at {
+            return false;
+        }
+        if self.sleep_at < self.wake_at {
+            (self.sleep_at..self.wake_at).contains(&minute)
+        } else {
+            minute >= self.sleep_at || minute < self.wake_at
+        }
+    }
+
+    /// Read the appearance, treating a missing or unreadable row as its default
     pub async fn load() -> Res<Self> {
-        let show_location = SQL::select_setting_by_name(SHOW_LOCATION_KEY).await?;
-        let show_date = SQL::select_setting_by_name(SHOW_DATE_KEY).await?;
+        let defaults = Self::default();
+        let flag = |value: Option<String>| value.as_deref() == Some("true");
+        let number = |value: Option<String>| value.and_then(|value| value.parse::<f32>().ok());
+        let minutes = |value: Option<String>| value.and_then(|value| value.parse::<u16>().ok());
+
         let fill = SQL::select_setting_by_name(FILL_MODE_KEY).await?;
-        let tiles = SQL::select_setting_by_name(TILES_KEY).await?;
 
         Ok(Self {
-            show_location: show_location.as_deref() == Some("true"),
-            show_date: show_date.as_deref() == Some("true"),
+            show_location: flag(SQL::select_setting_by_name(SHOW_LOCATION_KEY).await?),
+            show_date: flag(SQL::select_setting_by_name(SHOW_DATE_KEY).await?),
             fill: FillMode::ALL
                 .into_iter()
                 .find(|mode| fill.as_deref() == Some(mode.key()))
                 .unwrap_or_default(),
-            tiles: tiles.as_deref() == Some("true"),
-        })
+            tiles: flag(SQL::select_setting_by_name(TILES_KEY).await?),
+            travel_lines: flag(SQL::select_setting_by_name(TRAVEL_LINES_KEY).await?),
+            map_scale: number(SQL::select_setting_by_name(MAP_SCALE_KEY).await?)
+                .unwrap_or(defaults.map_scale),
+            screen_schedule: flag(SQL::select_setting_by_name(SCREEN_SCHEDULE_KEY).await?),
+            sleep_at: minutes(SQL::select_setting_by_name(SLEEP_AT_KEY).await?)
+                .unwrap_or(defaults.sleep_at),
+            wake_at: minutes(SQL::select_setting_by_name(WAKE_AT_KEY).await?)
+                .unwrap_or(defaults.wake_at),
+        }.clamped())
     }
 
+    /// Persist, clamping first so an out-of-range value never reaches the
+    /// database
     pub async fn save(&self) -> Res<Self> {
-        SQL::insert_or_update_setting(SHOW_LOCATION_KEY, &self.show_location.to_string()).await?;
-        SQL::insert_or_update_setting(SHOW_DATE_KEY, &self.show_date.to_string()).await?;
-        SQL::insert_or_update_setting(FILL_MODE_KEY, self.fill.key()).await?;
-        SQL::insert_or_update_setting(TILES_KEY, &self.tiles.to_string()).await?;
-        Ok(*self)
+        let saved = self.clamped();
+        SQL::insert_or_update_setting(SHOW_LOCATION_KEY, &saved.show_location.to_string()).await?;
+        SQL::insert_or_update_setting(SHOW_DATE_KEY, &saved.show_date.to_string()).await?;
+        SQL::insert_or_update_setting(FILL_MODE_KEY, saved.fill.key()).await?;
+        SQL::insert_or_update_setting(TILES_KEY, &saved.tiles.to_string()).await?;
+        SQL::insert_or_update_setting(TRAVEL_LINES_KEY, &saved.travel_lines.to_string()).await?;
+        SQL::insert_or_update_setting(MAP_SCALE_KEY, &saved.map_scale.to_string()).await?;
+        SQL::insert_or_update_setting(SCREEN_SCHEDULE_KEY, &saved.screen_schedule.to_string()).await?;
+        SQL::insert_or_update_setting(SLEEP_AT_KEY, &saved.sleep_at.to_string()).await?;
+        SQL::insert_or_update_setting(WAKE_AT_KEY, &saved.wake_at.to_string()).await?;
+        Ok(saved)
     }
+}
+
+/// A time of day in minutes after midnight, as 24-hour HH:MM
+pub fn format_time_of_day(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
 }
 
 /// Parse a duration typed by a person into seconds.
@@ -285,6 +377,25 @@ pub fn slider_to_period(position: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_schedule_spans() {
+        let overnight = Appearance { screen_schedule: true, sleep_at: 22 * 60, wake_at: 7 * 60, ..Default::default() };
+        assert!(overnight.scheduled_off_at(23 * 60));
+        assert!(overnight.scheduled_off_at(0));
+        assert!(overnight.scheduled_off_at(6 * 60 + 59));
+        assert!(!overnight.scheduled_off_at(7 * 60));
+        assert!(!overnight.scheduled_off_at(12 * 60));
+        assert!(overnight.scheduled_off_at(22 * 60));
+
+        let daytime = Appearance { screen_schedule: true, sleep_at: 9 * 60, wake_at: 17 * 60, ..Default::default() };
+        assert!(daytime.scheduled_off_at(12 * 60));
+        assert!(!daytime.scheduled_off_at(8 * 60));
+        assert!(!daytime.scheduled_off_at(17 * 60));
+
+        let disabled = Appearance { screen_schedule: false, ..overnight };
+        assert!(!disabled.scheduled_off_at(23 * 60));
+    }
 
     #[test]
     fn parses_durations() {

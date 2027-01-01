@@ -5,6 +5,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use iced::widget::{container, Shader};
 use crate::display::slideshow::{self, Slide, Slideshow, Texture};
+use crate::display::screen;
 use iced::{
     Element,
     Length,
@@ -90,6 +91,12 @@ pub enum Message {
 
     // Shuffle the album's order and switch to a random photo now
     Shuffle,
+
+    // Bring the screen's power in line with the schedule and any manual
+    // override; a manual sleep (false) or wake (true); a switch completed
+    ScreenTick,
+    SetScreen(bool),
+    ScreenPowered(bool, Result<&'static str, String>),
 
     // Advance the crossfade between the outgoing and incoming photo
     FadeTick,
@@ -189,7 +196,27 @@ struct Fade {
     duration: std::time::Duration,
     tile: usize,
     previous: Option<Shown>,
+    // Whether this switch added a line to the travel trail, which is then
+    // drawn out in step with the fade
+    trail_grew: bool,
 }
+
+/// Hops shorter than this (km) are the same place, and draw no travel line
+const TRAIL_MIN_HOP_KM: f32 = 50.0;
+/// The most travel lines kept; the oldest goes when another is added
+pub const TRAIL_MAX: usize = 12;
+
+/// Great-circle distance in km between two (latitude, longitude) points
+fn distance_km(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (lat_a, lon_a) = (a.0.to_radians(), a.1.to_radians());
+    let (lat_b, lon_b) = (b.0.to_radians(), b.1.to_radians());
+    let h = ((lat_b - lat_a) / 2.0).sin().powi(2)
+        + lat_a.cos() * lat_b.cos() * ((lon_b - lon_a) / 2.0).sin().powi(2);
+    2.0 * 6371.0 * h.sqrt().min(1.0).asin()
+}
+
+/// How often the screen's power is checked against its schedule
+const SCREEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long to keep drawing frames after a crossfade has finished.
 ///
@@ -307,6 +334,21 @@ pub struct Application {
     // fills an empty tile, or replaces the one after `focus`.
     tiles: [Option<Shown>; TILE_COUNT],
     focus: usize,
+
+    // Travel lines between the places photos were taken, oldest first, as
+    // ((latitude, longitude), (latitude, longitude)), and the last place a
+    // photo was taken. A hop within TRAIL_MIN_HOP_KM of the last place, or
+    // retracing a line already drawn, adds nothing.
+    trail: std::collections::VecDeque<((f32, f32), (f32, f32))>,
+    last_place: Option<(f32, f32)>,
+
+    // Screen power. None until first set, so a screen left off by an earlier
+    // run is switched back on. `screen_override` is a manual sleep or wake:
+    // what was asked, and whether the schedule wanted the screen on then; it
+    // lapses when the schedule next changes over.
+    screen_on: Option<bool>,
+    screen_switching: bool,
+    screen_override: Option<(bool, bool)>,
     next_photo_idx: Option<usize>,
     next_handle: Option<ReflectionImage>,
 
@@ -352,6 +394,11 @@ impl Application {
             current_photo_idx: None,
             tiles: Default::default(),
             focus: 0,
+            trail: std::collections::VecDeque::new(),
+            last_place: None,
+            screen_on: None,
+            screen_switching: false,
+            screen_override: None,
             next_photo_idx: None,
             next_handle: None,
             next_gpu: None,
@@ -584,22 +631,91 @@ impl Application {
                     })
             },
 
-            Message::AppearanceLoaded(overlays) => {
-                self.appearance = overlays;
-                Task::none()
+            Message::AppearanceLoaded(appearance) => {
+                self.appearance = appearance;
+                Task::done(Message::ScreenTick)
+            },
+
+            Message::ScreenTick => {
+                let wanted = self.wanted_screen();
+                if self.screen_switching || self.screen_on == Some(wanted) {
+                    return Task::none();
+                }
+                self.screen_switching = true;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || screen::set_power(wanted))
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()))
+                    },
+                    move |result| Message::ScreenPowered(wanted, result)
+                )
+            },
+
+            // A sleep or wake from a control application. Matching what the
+            // schedule wants anyway, it simply cancels any earlier override.
+            Message::SetScreen(on) => {
+                let scheduled = self.scheduled_on();
+                self.screen_override = (on != scheduled).then_some((on, scheduled));
+                Task::batch(vec![
+                    Task::done(Message::ScreenTick),
+                    Task::done(Message::Send(self.screen_status())),
+                ])
+            },
+
+            Message::ScreenPowered(on, result) => {
+                self.screen_switching = false;
+                let woke = on && self.screen_on == Some(false);
+                // Even if the switch failed, a screen meant to be off shows
+                // black rather than carrying on with the slideshow.
+                self.screen_on = Some(on);
+
+                let state = if on { "on" } else { "off" };
+                let (error, text) = match result {
+                    Ok(tool) => (false, format!("Screen switched {state} ({tool})")),
+                    Err(error) => (true, format!("Could not switch the screen {state}: {error}")),
+                };
+                println!("{text}");
+
+                let mut tasks = vec![
+                    Task::done(Message::SyncEvent(SyncEvent::Log { error, text })),
+                    Task::done(Message::Send(self.screen_status())),
+                    // The wanted state may have changed while switching
+                    Task::done(Message::ScreenTick),
+                ];
+
+                // Waking: a fresh photo, with a full period ahead of it
+                if woke {
+                    self.last_switch = Instant::now();
+                    self.retime_cycle();
+                    tasks.push(Task::done(Message::LoadNextImage));
+                }
+                Task::batch(tasks)
             },
 
             // Shown from the next frame; saved, then echoed to every control
             // application so their switches agree.
             Message::ApplyAppearance(appearance) => {
+                let appearance = appearance.clamped();
                 let was_tiled = self.appearance.tiles;
+                let schedule_changed = (self.appearance.screen_schedule, self.appearance.sleep_at, self.appearance.wake_at)
+                    != (appearance.screen_schedule, appearance.sleep_at, appearance.wake_at);
                 self.appearance = appearance;
+
+                // A new schedule replaces any manual sleep or wake
+                if schedule_changed {
+                    self.screen_override = None;
+                }
 
                 let save = Task::future(async move { appearance.save().await })
                     .map(|res| match res {
                         Ok(saved) => Message::Send(DisplayToControl::AppearanceInformation(saved)),
                         Err(e) => Message::Error(e)
                     });
+                let save = match schedule_changed {
+                    true => Task::batch(vec![save, Task::done(Message::ScreenTick)]),
+                    false => save,
+                };
 
                 match (was_tiled, appearance.tiles) {
                     // Leaving tile mode: the latest photo carries on full
@@ -1299,6 +1415,8 @@ impl Application {
                 // Crossfade from whatever was there. The very first photo full
                 // screen appears at once rather than fading up from a blank
                 // screen; an empty tile fades up from black.
+                let trail_grew = self.extend_trail(shown_photo.as_ref());
+
                 let previous = self.tiles[target].take();
                 self.fade = match (&previous, tiled) {
                     (None, false) => None,
@@ -1307,6 +1425,7 @@ impl Application {
                         duration: self.settings.blur_duration(),
                         tile: target,
                         previous,
+                        trail_grew,
                     }),
                 };
 
@@ -1567,29 +1686,34 @@ impl Application {
         // which changes only when a sync finishes, so photo switches and
         // settings changes never rebuild it. If a sync outlasts the interval,
         // the extra tick just queues one more after it.
-        let cycle = match self.next_sync_at {
-            Some(next_sync_at) => Subscription::batch(vec![
-                cycle,
-                Subscription::run_with(next_sync_at, |next_sync_at| {
-                    IntervalStream::new(tokio::time::interval_at(
-                        tokio::time::Instant::from_std(*next_sync_at),
-                        SYNC_INTERVAL
-                    ))
-                }).map(|_| Message::SynchronisePhotos)
-            ]),
-            None => cycle
+        let sync = match self.next_sync_at {
+            Some(next_sync_at) => Subscription::run_with(next_sync_at, |next_sync_at| {
+                IntervalStream::new(tokio::time::interval_at(
+                    tokio::time::Instant::from_std(*next_sync_at),
+                    SYNC_INTERVAL
+                ))
+            }).map(|_| Message::SynchronisePhotos),
+            None => Subscription::none()
         };
+
+        // Check the screen's power against its schedule
+        let screen_check = Subscription::run_with(SCREEN_CHECK_INTERVAL, |interval| {
+            IntervalStream::new(tokio::time::interval(*interval))
+        }).map(|_| Message::ScreenTick);
+
+        // While the screen is off photos stand still and nothing is drawn:
+        // syncing, networking and the screen check carry on.
+        if self.screen_on == Some(false) {
+            return Subscription::batch(vec![sync, screen_check]);
+        }
 
         // Frames are drawn while a crossfade runs, and for a short while after it
         // ends (see `SETTLE_DURATION`). A photo sitting still needs none.
+        let mut subscriptions = vec![cycle, sync, screen_check];
         if self.fade.is_some() || self.settling_until.is_some() {
-            Subscription::batch(vec![
-                cycle,
-                iced::window::frames().map(|_| Message::FadeTick)
-            ])
-        } else {
-            cycle
+            subscriptions.push(iced::window::frames().map(|_| Message::FadeTick));
         }
+        Subscription::batch(subscriptions)
     }
 
     /// View logic of the application
@@ -1599,6 +1723,19 @@ impl Application {
     /// before while a fade runs. Each screen or tile is drawn by one shader
     /// pass; see `slideshow`.
     pub fn view(&self) -> Element<'_, Message> {
+        // Nothing to draw while the screen is off; the output is powered
+        // down, and a still, black view gives the renderer no work.
+        if self.screen_on == Some(false) {
+            return container(iced::widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Color::BLACK.into()),
+                    ..Default::default()
+                })
+                .into();
+        }
+
         if self.nothing_shown() {
             return container(iced::widget::text("No selected handle..."))
                 .width(Length::Fill)
@@ -1664,6 +1801,16 @@ impl Application {
 
         let fade = self.fade.as_ref().filter(|fade| fade.tile == tile);
 
+        // The newest travel line is drawn out as the fade that added it runs
+        let trail = match self.appearance.travel_lines {
+            true => self.trail.iter().copied().collect(),
+            false => Vec::new(),
+        };
+        let trail_progress = match fade {
+            Some(fade) if fade.trail_grew => fade.progress(),
+            _ => 1.0,
+        };
+
         let photo = Shader::new(Slideshow {
             slot: tile,
             current: shown.slide(),
@@ -1673,6 +1820,9 @@ impl Application {
             show_date: self.appearance.show_date,
             fill: self.appearance.fill == crate::backend::database::settings::FillMode::Fill,
             overlay_scale,
+            map_scale: self.appearance.map_scale,
+            trail,
+            trail_progress,
         })
             .width(Length::Fill)
             .height(Length::Fill);
@@ -1702,6 +1852,65 @@ impl Application {
     /// Whether no photo is on screen at all
     fn nothing_shown(&self) -> bool {
         self.tiles.iter().all(Option::is_none)
+    }
+
+    /// Note where a newly shown photo was taken, adding a travel line from
+    /// the last place unless it is the same place or retraces a line already
+    /// drawn (either way round). Returns whether a line was added.
+    fn extend_trail(&mut self, photo: Option<&Photo>) -> bool {
+        let Some(here) = photo.and_then(|photo| Some((photo.latitude? as f32, photo.longitude? as f32))) else {
+            return false;
+        };
+        let Some(last) = self.last_place else {
+            self.last_place = Some(here);
+            return false;
+        };
+        if distance_km(last, here) <= TRAIL_MIN_HOP_KM {
+            return false;
+        }
+        self.last_place = Some(here);
+
+        let same = |a: (f32, f32), b: (f32, f32)| distance_km(a, b) <= TRAIL_MIN_HOP_KM;
+        let retraced = self.trail.iter().any(|(from, to)| {
+            (same(*from, last) && same(*to, here)) || (same(*from, here) && same(*to, last))
+        });
+        if retraced {
+            return false;
+        }
+
+        if self.trail.len() >= TRAIL_MAX {
+            self.trail.pop_front();
+        }
+        self.trail.push_back((last, here));
+        true
+    }
+
+    /// Whether the schedule wants the screen on now (local time)
+    fn scheduled_on(&self) -> bool {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        !self.appearance.scheduled_off_at(minute)
+    }
+
+    /// Whether the screen should be on: a manual sleep or wake while it
+    /// lasts, else the schedule. An override lapses once the schedule has
+    /// changed over since it was made.
+    fn wanted_screen(&mut self) -> bool {
+        let scheduled = self.scheduled_on();
+        match self.screen_override {
+            Some((wanted, scheduled_then)) if scheduled_then == scheduled => wanted,
+            Some(_) => {
+                self.screen_override = None;
+                scheduled
+            }
+            None => scheduled,
+        }
+    }
+
+    /// The screen's state for control applications
+    pub fn screen_status(&self) -> DisplayToControl {
+        DisplayToControl::ScreenStatus(self.screen_on != Some(false), self.screen_override.is_some())
     }
 }
 

@@ -380,9 +380,10 @@ pub fn process_packet(
         // control application that has just connected sees the history too.
         ArchivedControlToDisplay::RequestSyncStatus => {
             let now = std::time::Instant::now();
-            let mut messages = vec![Message::Send(
-                DisplayToControl::SyncStatus(application.sync_status())
-            )];
+            let mut messages = vec![
+                Message::Send(DisplayToControl::SyncStatus(application.sync_status())),
+                Message::Send(application.screen_status()),
+            ];
             if let Some(usage) = application.storage_usage {
                 messages.push(Message::Send(DisplayToControl::StorageUsage(usage)));
             }
@@ -426,6 +427,8 @@ pub fn process_packet(
         ),
 
         ArchivedControlToDisplay::Shuffle => Task::done(Message::Shuffle),
+
+        ArchivedControlToDisplay::SetScreen(on) => Task::done(Message::SetScreen(*on)),
 
         // Apply new timing settings. Clamping, persistence and the echo back to
         // the control applications all happen in the ApplySettings handler.

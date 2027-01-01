@@ -17,7 +17,8 @@ use lan_tcp::networking::node::{Destination, Node, RecvPacket, SendPacket};
 use crate::{
     backend::{
         database::settings::{
-            self, Appearance, FillMode, Settings, BLUR_MIN, PERIOD_MAX, PERIOD_MIN,
+            self, Appearance, FillMode, Settings, BLUR_MIN, MAP_SCALE_MAX, MAP_SCALE_MIN,
+            MINUTES_PER_DAY, PERIOD_MAX, PERIOD_MIN,
         },
         database::sql::{Album, Photo},
         networking::network_message::{
@@ -39,6 +40,8 @@ mod mocha {
     pub const GREEN: Color    = Color { r: 0.651, g: 0.890, b: 0.631, a: 1.0 }; // #a6e3a1
     pub const MAUVE: Color    = Color { r: 0.796, g: 0.651, b: 0.969, a: 1.0 }; // #cba6f7
     pub const RED: Color      = Color { r: 0.953, g: 0.545, b: 0.659, a: 1.0 }; // #f38ba8
+    pub const PEACH: Color = Color { r: 0.980, g: 0.702, b: 0.529, a: 1.0 }; // #fab387
+    pub const YELLOW: Color = Color { r: 0.976, g: 0.886, b: 0.686, a: 1.0 }; // #f9e2af
     pub const MODAL_BG: Color = Color { r: 0.0,   g: 0.0,   b: 0.0,   a: 0.72 };
 }
 
@@ -134,6 +137,20 @@ pub enum Message {
     ToggleLocation(bool),
     ToggleDate(bool),
     ToggleTiles(bool),
+    ToggleTravelLines(bool),
+    MapScaleChanged(f32),
+    ToggleSchedule(bool),
+    // The screen schedule's two-handled range: the cursor moved to this x,
+    // a handle was grabbed, let go
+    ScheduleMoved(f32),
+    ScheduleGrabbed,
+    ScheduleReleased,
+    // Send the appearance as it stands to the display
+    CommitAppearance,
+    // Switch the screen off or on now; the display's answer
+    SleepNow,
+    WakeNow,
+    ScreenStatusReceived(bool, bool),
     SetFillMode(FillMode),
     AppearanceReceived(Appearance),
     Shuffle,
@@ -173,6 +190,14 @@ pub struct Application {
     // the settings page is open.
     pub settings: Settings,
     pub appearance: Appearance,
+
+    // Whether the display's screen is on, and whether by a manual override
+    pub screen_status: Option<(bool, bool)>,
+
+    // The screen schedule range: the cursor's x over it, and the handle
+    // being dragged (true: the sleep time, false: the wake time)
+    schedule_cursor: f32,
+    schedule_drag: Option<bool>,
     pub show_settings: bool,
 
     // Connection liveness. `last_seen` is the moment the most recent packet of
@@ -241,6 +266,9 @@ impl Default for Application {
             browsing_album: None,
             settings: Settings::default(),
             appearance: Appearance::default(),
+            screen_status: None,
+            schedule_cursor: 0.0,
+            schedule_drag: None,
             show_settings: false,
             last_seen: None,
             waiting_since: None,
@@ -542,6 +570,60 @@ impl Application {
                 Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
             }
 
+            Message::ToggleTravelLines(on) => {
+                self.appearance.travel_lines = on;
+                Task::done(Message::CommitAppearance)
+            }
+
+            // Shown while dragging; sent when let go
+            Message::MapScaleChanged(scale) => {
+                self.appearance.map_scale = scale;
+                Task::none()
+            }
+
+            Message::ToggleSchedule(on) => {
+                self.appearance.screen_schedule = on;
+                Task::done(Message::CommitAppearance)
+            }
+
+            Message::ScheduleMoved(x) => {
+                self.schedule_cursor = x;
+                if let Some(sleep_handle) = self.schedule_drag {
+                    let minute = schedule_minute(x);
+                    if sleep_handle {
+                        self.appearance.sleep_at = minute;
+                    } else {
+                        self.appearance.wake_at = minute;
+                    }
+                }
+                Task::none()
+            }
+
+            // Grab whichever handle is nearer the cursor, and move it there
+            Message::ScheduleGrabbed => {
+                let distance = |minute: u16| (schedule_x(minute) - self.schedule_cursor).abs();
+                let sleep_handle = distance(self.appearance.sleep_at) <= distance(self.appearance.wake_at);
+                self.schedule_drag = Some(sleep_handle);
+                Task::done(Message::ScheduleMoved(self.schedule_cursor))
+            }
+
+            Message::ScheduleReleased => match self.schedule_drag.take() {
+                Some(_) => Task::done(Message::CommitAppearance),
+                None => Task::none(),
+            },
+
+            Message::CommitAppearance => {
+                Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
+            }
+
+            Message::SleepNow => Task::done(Message::Send(ControlToDisplay::SetScreen(false))),
+            Message::WakeNow => Task::done(Message::Send(ControlToDisplay::SetScreen(true))),
+
+            Message::ScreenStatusReceived(on, manual) => {
+                self.screen_status = Some((on, manual));
+                Task::none()
+            }
+
             Message::ToggleTiles(on) => {
                 self.appearance.tiles = on;
                 Task::done(Message::Send(ControlToDisplay::SetAppearance(self.appearance)))
@@ -554,7 +636,15 @@ impl Application {
 
             // What the display actually saved
             Message::AppearanceReceived(appearance) => {
+                // Mid-drag, the schedule handles follow the cursor rather
+                // than jumping back to an echo of an earlier position
+                let dragging = self.schedule_drag.is_some();
+                let (sleep_at, wake_at) = (self.appearance.sleep_at, self.appearance.wake_at);
                 self.appearance = appearance;
+                if dragging {
+                    self.appearance.sleep_at = sleep_at;
+                    self.appearance.wake_at = wake_at;
+                }
                 Task::none()
             }
 
@@ -719,6 +809,25 @@ impl Application {
                 .color(if used_fraction > 0.9 { mocha::RED } else { mocha::SURFACE1 })
                 .size(12),
             );
+        }
+
+        // The display's screen, and switching it now
+        if let Some((on, manual)) = self.screen_status {
+            let state = match (on, manual) {
+                (true, false) => "· Screen on",
+                (true, true) => "· Screen on (woken)",
+                (false, false) => "· Screen off (scheduled)",
+                (false, true) => "· Screen off (slept)",
+            };
+            row = row.push(text(state).color(if on { mocha::SURFACE1 } else { mocha::PEACH }).size(12));
+
+            let mut screen_button = button(text(if on { "Sleep now" } else { "Wake now" }).size(12))
+                .style(pill_button_style(if on { mocha::SURFACE1 } else { mocha::PEACH }, mocha::MAUVE))
+                .padding([4, 12]);
+            if live {
+                screen_button = screen_button.on_press(if on { Message::SleepNow } else { Message::WakeNow });
+            }
+            row = row.push(screen_button);
         }
 
         // Pressing it mid-sync still works (another sync follows), but the
@@ -1074,11 +1183,38 @@ impl Application {
                 Message::ToggleLocation,
             ))
             .push(overlay_switch(
+                "Travel lines",
+                "Gently curved lines on the map tracing the journey from one photo's place to the next. Hops under 50 km, and journeys already drawn, add no line; the 12 latest are kept.",
+                self.appearance.travel_lines,
+                Message::ToggleTravelLines,
+            ))
+            .push(
+                Column::new()
+                    .push(
+                        Row::new()
+                            .push(text("Map size").color(mocha::TEXT).size(15))
+                            .push(Space::new().width(Length::Fill))
+                            .push(
+                                text(format!("{:.0}%", self.appearance.map_scale * 100.0))
+                                    .color(mocha::BLUE)
+                                    .size(15),
+                            )
+                            .align_y(Vertical::Center),
+                    )
+                    .push(
+                        slider(MAP_SCALE_MIN..=MAP_SCALE_MAX, self.appearance.map_scale, Message::MapScaleChanged)
+                            .step(0.05_f32)
+                            .on_release(Message::CommitAppearance),
+                    )
+                    .spacing(6),
+            )
+            .push(overlay_switch(
                 "Date",
                 "The date each photo was taken, like 12th Nov 2024, in the bottom left.",
                 self.appearance.show_date,
                 Message::ToggleDate,
             ))
+            .push(self.schedule_row())
             .push(
                 Column::new()
                     .push(
@@ -1102,7 +1238,7 @@ impl Application {
             )
             .spacing(20);
 
-        let page = container(
+        let page = container(Scrollable::new(
             Column::new()
                 .push(
                     Row::new()
@@ -1132,7 +1268,7 @@ impl Application {
                 )
                 .spacing(20)
                 .padding(24),
-        )
+        ))
         .style(|_| container::Style {
             background: Some(Background::Color(mocha::MANTLE)),
             border: Border {
@@ -1153,6 +1289,104 @@ impl Application {
             .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
+            .into()
+    }
+
+    /// The screen schedule: a switch, and a 24-hour track with two handles,
+    /// the time the screen goes off and the time it comes back, the span
+    /// between them (which may wrap past midnight) shaded.
+    fn schedule_row(&self) -> Element<'_, Message> {
+        let appearance = &self.appearance;
+        let (sleep_x, wake_x) = (schedule_x(appearance.sleep_at), schedule_x(appearance.wake_at));
+        let active = appearance.screen_schedule;
+        let shade = if active { mocha::MAUVE } else { mocha::SURFACE1 };
+
+        let bar = |from: f32, to: f32, colour: Color| -> Element<'_, Message> {
+            Row::new()
+                .push(Space::new().width(Length::Fixed(from)))
+                .push(
+                    container(Space::new())
+                        .width(Length::Fixed((to - from).max(0.0)))
+                        .height(Length::Fixed(6.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(colour)),
+                            border: Border { radius: 3.0.into(), ..Border::default() },
+                            ..container::Style::default()
+                        }),
+                )
+                .height(Length::Fill)
+                .align_y(Vertical::Center)
+                .into()
+        };
+        let knob = |x: f32, colour: Color| -> Element<'_, Message> {
+            Row::new()
+                .push(Space::new().width(Length::Fixed((x - SCHEDULE_KNOB / 2.0).max(0.0))))
+                .push(
+                    container(Space::new())
+                        .width(Length::Fixed(SCHEDULE_KNOB))
+                        .height(Length::Fixed(SCHEDULE_KNOB))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(colour)),
+                            border: Border { radius: (SCHEDULE_KNOB / 2.0).into(), color: mocha::BASE, width: 2.0 },
+                            ..container::Style::default()
+                        }),
+                )
+                .height(Length::Fill)
+                .align_y(Vertical::Center)
+                .into()
+        };
+
+        let mut layers = iced::widget::Stack::new()
+            .width(Length::Fixed(SCHEDULE_WIDTH))
+            .height(Length::Fixed(SCHEDULE_HEIGHT))
+            .push(bar(0.0, SCHEDULE_WIDTH, mocha::SURFACE0));
+        if appearance.sleep_at <= appearance.wake_at {
+            layers = layers.push(bar(sleep_x, wake_x, shade));
+        } else {
+            layers = layers
+                .push(bar(0.0, wake_x, shade))
+                .push(bar(sleep_x, SCHEDULE_WIDTH, shade));
+        }
+        let layers = layers
+            .push(knob(wake_x, if active { mocha::YELLOW } else { mocha::SURFACE1 }))
+            .push(knob(sleep_x, if active { mocha::BLUE } else { mocha::SURFACE1 }));
+
+        let track = mouse_area(layers)
+            .on_move(|point| Message::ScheduleMoved(point.x))
+            .on_press(Message::ScheduleGrabbed)
+            .on_release(Message::ScheduleReleased)
+            .on_exit(Message::ScheduleReleased);
+
+        let hours = Row::from_iter(["00:00", "06:00", "12:00", "18:00", "24:00"].into_iter().enumerate().flat_map(|(i, label)| {
+            let mut parts: Vec<Element<'_, Message>> = Vec::new();
+            if i > 0 {
+                parts.push(Space::new().width(Length::Fill).into());
+            }
+            parts.push(text(label).color(mocha::SURFACE1).size(11).into());
+            parts
+        }))
+        .width(Length::Fixed(SCHEDULE_WIDTH));
+
+        Column::new()
+            .push(
+                Row::new()
+                    .push(text("Screen schedule").color(mocha::TEXT).size(15))
+                    .push(Space::new().width(Length::Fill))
+                    .push(toggler(active).on_toggle(Message::ToggleSchedule).size(20))
+                    .align_y(Vertical::Center),
+            )
+            .push(
+                text(format!(
+                    "Off at {} (blue), back on at {} (yellow). Drag either end. Sleep now and Wake now, beside Sync now, hold until the schedule next changes over.",
+                    settings::format_time_of_day(appearance.sleep_at),
+                    settings::format_time_of_day(appearance.wake_at),
+                ))
+                .color(mocha::SURFACE1)
+                .size(12),
+            )
+            .push(track)
+            .push(hours)
+            .spacing(6)
             .into()
     }
 
@@ -1602,4 +1836,23 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// The screen schedule track's size, and its handles' diameter
+const SCHEDULE_WIDTH: f32 = 400.0;
+const SCHEDULE_HEIGHT: f32 = 28.0;
+const SCHEDULE_KNOB: f32 = 16.0;
+/// Schedule times move in steps of this many minutes
+const SCHEDULE_STEP: u16 = 15;
+
+/// Where on the schedule track a time of day falls
+fn schedule_x(minute: u16) -> f32 {
+    minute as f32 / MINUTES_PER_DAY as f32 * SCHEDULE_WIDTH
+}
+
+/// The time of day at a point on the schedule track, to the nearest step
+fn schedule_minute(x: f32) -> u16 {
+    let fraction = (x / SCHEDULE_WIDTH).clamp(0.0, 1.0);
+    let steps = (fraction * (MINUTES_PER_DAY / SCHEDULE_STEP) as f32).round() as u16;
+    (steps * SCHEDULE_STEP).min(MINUTES_PER_DAY - SCHEDULE_STEP)
 }

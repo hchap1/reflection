@@ -179,6 +179,10 @@ pub enum ControlToDisplay {
 
     // Shuffle the active album's order and switch to a random photo now
     Shuffle,
+
+    // Switch the screen on (true) or off (false) now. Holds until the screen
+    // schedule next changes over, if it is on.
+    SetScreen(bool),
 }
 
 #[derive(Clone, Debug, Archive, Serialize, Deserialize)]
@@ -250,4 +254,8 @@ pub enum DisplayToControl {
     // How photos are presented. Sent in answer to RequestSettings, and to
     // every control application when it changes.
     AppearanceInformation(Appearance),
+
+    // Whether the screen is on, and whether that is a manual override of the
+    // schedule. Sent on change, and in answer to RequestSyncStatus.
+    ScreenStatus(bool, bool),
 }

@@ -200,6 +200,10 @@ pub fn process_packet(application: &mut Application, recv_packet: RecvPacket) ->
                 Task::done(Message::SyncLogReceived(entry))
             },
 
+            ArchivedDisplayToControl::ScreenStatus(on, manual) => {
+                Task::done(Message::ScreenStatusReceived(*on, *manual))
+            },
+
             ArchivedDisplayToControl::AppearanceInformation(appearance) => {
                 Task::done(Message::AppearanceReceived(rkyv::deserialize::<
                     crate::backend::database::settings::Appearance,
